@@ -1,7 +1,8 @@
 # План реализации модуля storage (Унифицированное завершение и dump)
 
-Статус: выполнен и проверен; согласован со спецификацией [spec.md](spec.md)
-и [design.md](design.md).
+Статус: требования ST-001–ST-009 выполнены и проверены; расширение ST-010–ST-011
+добавлено в план (раздел 5) и ещё не реализовано.
+Согласовано со спецификацией [spec.md](spec.md) и [design.md](design.md).
 Основание: `specs/storage/spec.md`, `specs/storage/design.md`, `specs/ontology/spec.md`, `AGENTS.md`.
 
 ## 1. Соответствие требованиям спецификации
@@ -86,3 +87,16 @@ cmake --build build --target docs
 - `git diff --check` — успешно.
 
 Проверки на Raspberry Pi и физическое отключение питания не выполнялись.
+
+## 5. План расширения (ST-010–ST-011)
+
+| Требование | Описание | Реализация | Способ проверки |
+|---|---|---|---|
+| **ST-010** | `updateName(id, name)` с сохранением ключей и ID | `IDeviceStorage::updateName`, `InMemoryDeviceStorage`, `SQLiteDeviceStorage` | `StorageTests.cpp`, `SQLStorageTests.cpp` |
+| **ST-011** | `remove(id)` с сохранением монотонного счётчика ID | `IDeviceStorage::remove`, `InMemoryDeviceStorage`, `SQLiteDeviceStorage` | `StorageTests.cpp`, `SQLStorageTests.cpp` |
+
+### Последовательность работ
+- [ ] 5.1. Объявить `updateName` и `remove` в `storage/include/storage/interfaces/IDeviceStorage.h` с русской Doxygen-документацией.
+- [ ] 5.2. Реализовать оба метода в `InMemoryDeviceStorage` (без уменьшения `next_local_id`) и `SQLiteDeviceStorage` (параметризованные `UPDATE` / `DELETE`, `ensureOpen()`, запрет `NUL`).
+- [ ] 5.3. Добавить проверки в `tests/StorageTests.cpp` и `tests/SQLStorageTests.cpp` (успех, отсутствующий ID, повторный `remove`, кириллица и апострофы, запрет `NUL`, `logic_error` после `close()`).
+- [ ] 5.4. Проверить сборку, `ctest --test-dir build -R 'storage|sqlite_dump' --output-on-failure`, `docs`, `clang-format` и `git diff --check`.

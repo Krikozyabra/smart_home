@@ -1,6 +1,7 @@
 # Технические решения модуля device_management
 
-Статус: согласовано со спецификацией [spec.md](spec.md); реализовано.
+Статус: DM-001–DM-006 согласованы со спецификацией [spec.md](spec.md) и реализованы;
+расширение DM-007–DM-008 спроектировано (раздел 7) и ещё не реализовано.
 Основание: `specs/device_management/spec.md`, `specs/README.md`, `AGENTS.md`, архитектура модулей `storage`, `registry`, `ontology` и `runtime`.
 Целевая платформа — Linux, Raspberry Pi 4b 8/120 (SD-card), приложение C++17.
 
@@ -144,3 +145,31 @@ class DeviceManager {
 - `restoreStoredDevices`: логирует факт успешного восстановления на уровне `Info`.
 - `registerDiscoveredDevice`: логирует успешную регистрацию на уровне `Debug` с указанием `context.device_id`.
 - Ошибки не логируются внутри менеджера повторно: исключения пробрасываются на границу обработки в вызывающий код.
+
+---
+
+## 7. Проектируемое расширение: переименование и удаление устройств (DM-007–DM-008)
+
+### 7.1. Предпосылка в `SmartHome::Registry`
+- `DeviceRegistry` дополняется методом `bool remove(DeviceId id)`: удаляет владение драйвером (`unique_ptr`) из таблицы `drivers` и возвращает `true`, если драйвер был найден (иначе `false`).
+
+### 7.2. Переименование устройства (`renameDevice`)
+```cpp
+bool renameDevice(DeviceId id, const std::string &new_name);
+```
+1. Проверка `new_name`: непустая строка без символа `NUL` (`std::invalid_argument`) и неотрицательность `id`.
+2. Вызов `storage.updateName(id, new_name)`: если `false` (устройство отсутствует в инвентаре), возвращает `false` без изменения `DeviceRegistry` и `IOntologyStorage`.
+3. Если драйвер активен в `device_registry.find(id)`: вызов `driver->device().setName(new_name)`.
+4. Синхронизация графа: `ontology_storage.addDevice({id, new_name})` — по контракту `ON-001` обновляет только `name` узла, сохраняя связи `LOCATED_IN` и `HAS_FEATURE`.
+5. Последующие `DeviceManager::restoreStoredDevices()`, `registerDiscoveredDevice()` и `validateGraph()` видят одинаковое имя во всех подсистемах.
+
+### 7.3. Удаление устройства (`removeDevice`)
+```cpp
+bool removeDevice(DeviceId id);
+```
+1. Проверка неотрицательности `id` (`std::invalid_argument`).
+2. Удаление узла и всех его связей из графа: `bool in_graph = ontology_storage.deleteDevice(id);`.
+3. Удаление активного драйвера из реестра: `bool in_registry = device_registry.remove(id);`.
+4. Удаление записи из инвентаря: `bool in_storage = storage.remove(id);`.
+5. Возвращает `in_graph || in_registry || in_storage`.
+6. **Устойчивость к частичному сбою**: если сбой возник на одном из шагов, уже удалённые подсистемы не откатываются, а повторный вызов `removeDevice(id)` безопасно завершает удаление оставшихся следов. Долговечность на диске обеспечивает следующий снимок `SaveWorker` в `runtime`.

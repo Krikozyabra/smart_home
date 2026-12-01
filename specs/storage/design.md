@@ -1,6 +1,7 @@
 # Технические решения модуля storage
 
-Статус: согласовано со спецификацией [spec.md](spec.md).
+Статус: требования ST-001–ST-009 реализованы и согласованы со спецификацией [spec.md](spec.md);
+расширение ST-010–ST-011 спроектировано и ещё не реализовано.
 Основание: `specs/storage/spec.md`, `specs/ontology/spec.md`, `AGENTS.md`.
 Целевая платформа — Linux, Raspberry Pi 4b 8/120 (SD-card), приложение C++17.
 
@@ -100,3 +101,24 @@ virtual void close() = 0;
 - Не содержат фоновых потоков и таймеров периодического сброса.
 - Поддерживают опциональный `dump_path` для финального автодампа в `close()`.
 - Идемпотентно обрабатывают повторный `close()` и отклоняют операции после закрытия через `std::logic_error`.
+
+---
+
+## 5. Проектируемое расширение: обновление имени и удаление (ST-010–ST-011)
+
+Для поддержки согласованного переименования и удаления устройств (`DM-007`–`DM-008`, `NLU-004`):
+
+1. **Расширение `IDeviceStorage`**:
+   ```cpp
+   virtual bool updateName(DeviceId id, const std::string &name) = 0;
+   virtual bool remove(DeviceId id) = 0;
+   ```
+2. **Контракт и проверки**:
+   - Обе операции сначала вызывают `ensureOpen()` (`std::logic_error("Storage is closed.")` после `close()`).
+   - `updateName(id, name)` проверяет отсутствие `NUL` в `name` и неотрицательность `id` (`std::invalid_argument`). Пустая строка `name` допускается, как и в `insert()`.
+   - В `SQLiteDeviceStorage` используются параметризованные запросы:
+     - `UPDATE devices SET name = ? WHERE local_id = ?;` → возвращает `sqlite3_changes(database) > 0`;
+     - `DELETE FROM devices WHERE local_id = ?;` → возвращает `sqlite3_changes(database) > 0`.
+   - В `InMemoryDeviceStorage` поиск выполняется по `local_id` в `records` (или по вспомогательному индексу `local_id -> DeviceKey`); при `remove()` удаляется запись из `records`, при этом счётчик `next_local_id` **не уменьшается** (как и `AUTOINCREMENT` в SQLite).
+3. **Согласованность со снимками `persistence`**:
+   - В `state.sqlite` таблица `device_properties` связана через `ON DELETE CASCADE`; дополнительно `DeviceStateStore::storeProperties()` на границе снимка полностью перезаписывает свойства по актуальному `DeviceRegistry`, поэтому удалённое устройство не оставляет висящих свойств.

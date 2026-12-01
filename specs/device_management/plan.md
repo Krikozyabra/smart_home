@@ -1,6 +1,6 @@
 # План реализации модуля device_management (Capability-Based подход)
 
-Статус: согласован со спецификацией [spec.md](spec.md) и [design.md](design.md); реализован; результаты проверок приведены ниже.
+Статус: DM-001–DM-006 реализованы и проверены; расширение DM-007–DM-008 добавлено в план (раздел 5) и ещё не реализовано.
 Основание: `specs/device_management/spec.md`, `specs/device_management/design.md`, `AGENTS.md`.
 
 ## 1. Соответствие требованиям спецификации
@@ -94,3 +94,17 @@ cmake --build build --target docs
 частичный отказ регистрации в registry, повторную попытку и сохранение уже
 активных драйверов при ошибке подготовки остальных.
 Проверки аппаратуры Raspberry Pi не выполнялись.
+
+## 5. План расширения (DM-007–DM-008)
+
+| Требование | Описание | Реализация | Способ проверки |
+|---|---|---|---|
+| **DM-007** | Согласованное переименование `renameDevice` | `DeviceManager::renameDevice` + `IDeviceStorage::updateName` + `Device::setName` + `IOntologyStorage::addDevice` | `DeviceManagerTests.cpp` (переименование, сохранение комнаты/связей, повторный `restoreStoredDevices`, пустое имя/`NUL`) |
+| **DM-008** | Согласованное удаление `removeDevice` | `DeviceManager::removeDevice` + `IOntologyStorage::deleteDevice` + `DeviceRegistry::remove` + `IDeviceStorage::remove` | `DeviceRegistryTests.cpp` + `DeviceManagerTests.cpp` (полное удаление, отсутствующий ID, частичный отказ и повтор) |
+
+### Последовательность работ
+- [ ] 5.1. Завершить расширение `storage` (`ST-010`–`ST-011`).
+- [ ] 5.2. Добавить `DeviceRegistry::remove(DeviceId)` в `registry/include/registry/DeviceRegistry.h` и `registry/src/DeviceRegistry.cpp`; покрыть тестом в `tests/DeviceRegistryTests.cpp`.
+- [ ] 5.3. Добавить `renameDevice` и `removeDevice` в `DeviceManager.h/.cpp` с русской Doxygen-документацией.
+- [ ] 5.4. Расширить `tests/DeviceManagerTests.cpp` сценариями переименования, удаления, частичного отказа онтологии/инвентаря и повторного `restoreStoredDevices`/`scan`.
+- [ ] 5.5. Проверить сборку, `ctest --test-dir build --output-on-failure`, `docs`, `clang-format` и `git diff --check`.

@@ -1,6 +1,7 @@
 # Технические решения модуля audio
 
-Статус: решения реализованы; аппаратная проверка на Raspberry Pi ожидается.
+Статус: решения захвата (AM-001–AM-003) реализованы; аппаратная проверка на Raspberry Pi ожидается.
+Расширение воспроизведения (AM-004) спроектировано и ещё не реализовано.
 Основание: [spec.md](spec.md), staged diff, `AGENTS.md`, реализация и тесты
 модулей `oww` и `ontology`. Целевая платформа — Linux, Raspberry Pi 4b.
 
@@ -218,3 +219,36 @@ worker предшествует освобождению ресурсов, а в
 На Raspberry Pi измеряются память, CPU, задержка остановки и способность
 потребителя успевать за захватом. Детальная последовательность работ
 и критерии готовности приведены в [plan.md](plan.md).
+
+## 10. Проектируемое расширение: воспроизведение звука (AM-004)
+
+Для подключения голосового конвейера (`SmartHome::Voice`) и `SmartHome::Tts` модуль
+расширяется контрактом синхронного воспроизведения без раскрытия ALSA в публичных заголовках:
+
+- **Новые публичные заголовки C++17** (`audio/include/audio/`):
+  - `PlaybackConfig.h`: `device_name = "default"`, `sample_rate_hz = 24000`,
+    `channels = Channels::Mono`, `validatePlaybackConfig(const PlaybackConfig&)`.
+  - `IAudioPlayback.h`:
+    ```cpp
+    class IAudioPlayback {
+    public:
+        virtual ~IAudioPlayback() = default;
+        virtual PlaybackConfig getConfig() const = 0;
+        virtual void play(const std::int16_t *pcm_data, std::size_t sample_count) = 0;
+        virtual void stop() noexcept = 0;
+    };
+    ```
+  - `AlsaAudioPlayback.h`: `final` реализация `IAudioPlayback` с `std::unique_ptr<Impl>`
+    (PIMPL, move-only или non-copyable).
+- **Поведение ALSA playback**:
+  - `validatePlaybackConfig` отклоняет пустое/NUL имя устройства, неположительную частоту
+    и неизвестное число каналов с `std::invalid_argument`.
+  - `play()` проверяет кратность `sample_count` числу каналов; пустой буфер (`0`) — безопасный no-op;
+    некорректные указатель/размер дают `std::invalid_argument`.
+  - Внутри `Impl` открывается `SND_PCM_STREAM_PLAYBACK` (interleaved `SND_PCM_FORMAT_S16`),
+    запись выполняется чанками с обработкой `EINTR`, `EAGAIN` и `EPIPE` (underrun) / ошибок устройства
+    в `std::runtime_error`, а `stop()` выставляет флаг прерывания и будит ожидание без исключений,
+    позволяя голосовому конвейеру быстро завершать воспроизведение при остановке.
+- **Тестирование**: `tests/AudioPlaybackTests.cpp` проверяет валидацию конфигурации,
+  краевые размеры буферов, отмену через `stop()` и цикл воспроизведения на приватном
+  подставном sink-интерфейсе без звуковой карты, а также интеграцию с программным ALSA `null`.

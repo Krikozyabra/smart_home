@@ -1,6 +1,7 @@
 # План реализации модуля audio
 
-Статус: программная реализация выполнена; аппаратная проверка ожидается.
+Статус: программная реализация захвата (AM-001–AM-003) выполнена; аппаратная проверка ожидается.
+Расширение воспроизведения (AM-004) добавлено в план как новый этап (раздел 8).
 Результаты проверок реализации приведены в разделе 7.
 Основание: [спецификация](spec.md) и [технические решения](design.md).
 План учитывает C++17, структуру существующих `oww` и `ontology`,
@@ -199,3 +200,15 @@ Raspberry Pi (CPU/RAM, длительный захват, задержка ос�
 --dump-hw-params -t raw -f S16_LE -c 1 -r 16000 -d 1 /dev/null` сообщил
 `Cannot get card index for 1`. Проверку plughw на микрофоне нужно повторить
 на стороне пользователя.
+
+## 8. План расширения: воспроизведение звука (AM-004)
+
+| Требование или критерий | Реализация | Проверка |
+|---|---|---|
+| **AM-004**: `IAudioPlayback` и `AlsaAudioPlayback` (PIMPL) | `PlaybackConfig.h`, `IAudioPlayback.h`, `AlsaAudioPlayback.h/.cpp` | `AudioPlaybackTests.cpp` (валидация, размеры, прерывание `stop()`, фейковый sink + ALSA `null`) |
+
+### Последовательность работ (AM-004)
+- [ ] 8.1. Создать `audio/include/audio/PlaybackConfig.h`, `IAudioPlayback.h`, `AlsaAudioPlayback.h` с русскими Doxygen-комментариями (C++17, без типов ALSA).
+- [ ] 8.2. Реализовать `audio/src/PlaybackConfig.cpp` и `AlsaAudioPlayback.cpp` (приватный sink для тестов, прерывание `stop()`, `snd_pcm_drain` при штатном завершении).
+- [ ] 8.3. Обновить `audio/CMakeLists.txt` и `tests/CMakeLists.txt`, добавить `tests/AudioPlaybackTests.cpp`.
+- [ ] 8.4. Проверить сборку, `ctest --test-dir build -R '^audio_' --output-on-failure`, ASan/UBSan/TSan, `docs`, `clang-format` и `git diff --check`.
