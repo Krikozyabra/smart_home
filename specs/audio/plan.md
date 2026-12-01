@@ -208,7 +208,7 @@ Raspberry Pi (CPU/RAM, длительный захват, задержка ос�
 | **AM-004**: `IAudioPlayback` и `AlsaAudioPlayback` (PIMPL) | `PlaybackConfig.h`, `IAudioPlayback.h`, `AlsaAudioPlayback.h/.cpp` | `AudioPlaybackTests.cpp` (валидация, размеры, прерывание `stop()`, фейковый sink + ALSA `null`) |
 
 ### Последовательность работ (AM-004)
-- [ ] 8.1. Создать `audio/include/audio/PlaybackConfig.h`, `IAudioPlayback.h`, `AlsaAudioPlayback.h` с русскими Doxygen-комментариями (C++17, без типов ALSA).
-- [ ] 8.2. Реализовать `audio/src/PlaybackConfig.cpp` и `AlsaAudioPlayback.cpp` (приватный sink для тестов, прерывание `stop()`, `snd_pcm_drain` при штатном завершении).
-- [ ] 8.3. Обновить `audio/CMakeLists.txt` и `tests/CMakeLists.txt`, добавить `tests/AudioPlaybackTests.cpp`.
-- [ ] 8.4. Проверить сборку, `ctest --test-dir build -R '^audio_' --output-on-failure`, ASan/UBSan/TSan, `docs`, `clang-format` и `git diff --check`.
+- [x] 8.1. Создать `audio/include/audio/PlaybackConfig.h`, `IAudioPlayback.h`, `AlsaAudioPlayback.h` с русскими Doxygen-комментариями (C++17, без типов ALSA).
+- [x] 8.2. Реализовать `audio/src/PlaybackConfig.cpp` и `AlsaAudioPlayback.cpp` (приватный sink для тестов, прерывание `stop()`, `snd_pcm_drain` при штатном завершении).
+- [x] 8.3. Обновить `audio/CMakeLists.txt` и `tests/CMakeLists.txt`, добавить `tests/AudioPlaybackTests.cpp`.
+- [x] 8.4. Проверить сборку, `ctest --test-dir build -R '^audio_' --output-on-failure`, ASan/UBSan/TSan, `docs`, `clang-format` и `git diff --check`.

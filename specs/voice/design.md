@@ -1,6 +1,6 @@
 # Технические решения модуля voice
 
-Статус: проект архитектуры (код модуля ещё не реализован).
+Статус: решения реализованы в `SmartHome::Voice`.
 Основание: [spec.md](spec.md), `AGENTS.md`, контракты `audio`, `oww`, `stt`, `nlu`, `tts`, `events`.
 Целевая платформа — Linux, Raspberry Pi 4b 8/120 (SD-card), публичный API C++17.
 
@@ -34,7 +34,6 @@ voice/
     VoicePipeline.cpp
     VadStateMachine.h/.cpp
     TtsPhraseCache.h/.cpp
-    Testing.h            # Приватные тестовые точки
 ```
 
 - Пространство имён: `smart_home::voice`.
@@ -71,8 +70,8 @@ stateDiagram-v2
 
 ### Поведение VAD при длинной речи (> 5 секунд)
 1. При переходе в `WaitingSpeechOnset` или `WaitingClarifyOnset` запускается таймер ожидания **начала** речи (`5000` мс по умолчанию).
-2. Как только RMS кадра (80 мс, `pcm / 32768.0f`) превышает `vad_energy_threshold` на протяжении `vad_onset_frames` последовательных кадров (по умолчанию 2 кадра = 160 мс для отсечения щелчков), автомат переходит в `CapturingSpeech` и добавляет буфер предзаписи (`240` мс).
-3. В состоянии `CapturingSpeech` 5-секундное ограничение **не действует**: запись продолжается, пока пользователь говорит, до наступления `vad_silence_hangover_ms` (`800` мс) непрерывной тишины либо до жёсткого потолка RAM `max_utterance_seconds` (`30` с = `960` КиБ PCM16).
+2. Как только RMS кадра (80 мс, `pcm / 32768.0f`) достигает `vad_energy_threshold` на протяжении `vad_onset_frames` последовательных кадров (по умолчанию 2 кадра = 160 мс для отсечения щелчков), автомат переходит в `CapturingSpeech` и добавляет буфер предзаписи (`240` мс).
+3. В состоянии `CapturingSpeech` запись продолжается до `vad_silence_hangover_ms` (`800` мс) непрерывной тишины либо до жёсткого потолка `max_utterance_seconds` (`30` с = 960 000 байт PCM16). Предзапись и запись высказывания используют один буфер.
 
 ---
 
@@ -95,7 +94,7 @@ sequenceDiagram
     Play->>Play: IAudioPlayback::play(...)
     Note over Play: Очередь playback пуста
     Play->>Cap: setEchoGuard(false)
-    Cap->>Cap: snapshot() -> skip до last_sequence + post_playback_guard_ms -> oww.reset()
+    Cap->>Cap: Отбросить кадры кольца и кадры защитной паузы, затем oww.reset()
     alt expect_clarification == true
         Cap->>Cap: Перейти в WaitingClarifyOnset (без OWW)
     else обычный ответ
@@ -107,7 +106,8 @@ sequenceDiagram
 - **Поток 2 (`Playback Worker`)**: единственный последовательный потребитель `ITtsSynthesizer` и `IAudioPlayback`, обслуживающий очередь ответов и `TtsPhraseCache`. `echo_guard` остаётся активным на всём протяжении непустой очереди.
 - **Полудуплексный сброс кольца**: пока активен `echo_guard`, поток захвата не подаёт кадры в `IOpenWakeWord::processFrame()` и VAD. Когда очередь воспроизведения пустеет и `echo_guard` снимается, `Capture/AI Worker` делает актуальный `capture.snapshot()`, перематывает ожидаемый `next_sequence` на `last_sequence + 1` (без генерации ошибки пропуска), выдерживает `post_playback_guard_ms` (`160` мс по умолчанию) для затухания эха и вызывает `wake_word.reset()`.
 - **Кэш коротких фраз**: при `start()` заранее синтезирует фразы из `VoiceConfig::cached_phrases` (по умолчанию `«Я не рассл+ышал.»`), убирая задержку Silero TTS на частых ответах.
-- **Быстрое завершение (`stop()`)**: вызывает `playback_.stop()` (`AM-004`) и `capture_.stopContinuous()`, будит оба потока через `condition_variable` и выполняет `join()`.
+- **Завершение (`stop()`)** вызывает `playback_.stop()` (`AM-004`) и `capture_.stopContinuous()`, будит оба потока через `condition_variable` и выполняет `join()`. Если модель уже выполняет синхронный вызов, `join()` дожидается его возврата.
+- Внешнее объявление в полудуплексном режиме сбрасывает текущую запись. Если был задан вопрос уточнения, после объявления и защитной паузы ожидание начала ответа начинается заново. `half_duplex_playback = false` означает, что вызывающий обеспечивает внешний аппаратный AEC.
 
 ---
 

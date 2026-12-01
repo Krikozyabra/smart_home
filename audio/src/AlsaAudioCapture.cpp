@@ -1,5 +1,6 @@
 #include "Configuration.h"
 #include "PcmSource.h"
+#include "StopSignal.h"
 #ifdef SMART_HOME_AUDIO_TESTING
 #include "Testing.h"
 #endif
@@ -7,52 +8,18 @@
 #include <logging/Logging.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <exception>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <sys/eventfd.h>
-#include <system_error>
 #include <thread>
-#include <unistd.h>
 #include <utility>
 
 namespace smart_home::audio {
 namespace {
 constexpr auto NoProgressTimeout = std::chrono::seconds(5);
-
-class StopSignal {
-  public:
-    StopSignal() : fd_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
-        if (fd_ < 0)
-            throw std::system_error(errno, std::generic_category(),
-                                    "audio eventfd");
-    }
-    ~StopSignal() { ::close(fd_); }
-    StopSignal(const StopSignal &) = delete;
-    StopSignal &operator=(const StopSignal &) = delete;
-    void reset() noexcept {
-        std::uint64_t value;
-        while (::read(fd_, &value, sizeof(value)) < 0 && errno == EINTR) {
-        }
-        requested_.store(false);
-    }
-    void request() noexcept {
-        requested_.store(true);
-        const std::uint64_t value = 1;
-        while (::write(fd_, &value, sizeof(value)) < 0 && errno == EINTR) {
-        }
-    }
-    bool requested() const noexcept { return requested_.load(); }
-    int descriptor() const noexcept { return fd_; }
-
-  private:
-    int fd_;
-    std::atomic<bool> requested_{false};
-};
 } // namespace
 
 struct AlsaAudioCapture::Impl {
@@ -60,7 +27,7 @@ struct AlsaAudioCapture::Impl {
     const AudioConfig config;
     std::unique_ptr<detail::PcmSource> source;
     detail::ThreadLauncher launcher;
-    StopSignal stop;
+    detail::StopSignal stop;
     std::mutex lifecycle_mutex;
     Mode mode = Mode::Idle;
     std::thread worker;

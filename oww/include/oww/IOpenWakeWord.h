@@ -44,6 +44,13 @@ class IOpenWakeWord {
      */
     virtual float processFrame(const std::int16_t *pcm_frame) = 0;
 
+    /**
+     * @brief Восстанавливает начальный контекст тишины с загруженными моделями.
+     * @details Вызовы reset() и processFrame() сериализует вызывающий код.
+     * @throws std::runtime_error Ошибка прогрева модели.
+     */
+    virtual void reset() = 0;
+
     /** @brief Обрабатывает кадр фиксированного размера.
      * @param pcm_frame Кадр из 1280 отсчётов.
      * @return Вероятность ключевого слова в диапазоне [0, 1].

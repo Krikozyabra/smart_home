@@ -35,6 +35,8 @@ class OpenWakeWordDetector final : public IOpenWakeWord {
     using IOpenWakeWord::processFrame;
     const std::string &getModelPath() const noexcept override;
     float processFrame(const std::int16_t *pcm_frame) override;
+    void
+    reset() override; ///< Восстанавливает контекст без пересоздания сессий.
 
   private:
     struct Impl;

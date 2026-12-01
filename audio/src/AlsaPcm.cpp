@@ -1,3 +1,4 @@
+#include "PcmSink.h"
 #include "PcmSource.h"
 #include <algorithm>
 #include <alsa/asoundlib.h>
@@ -20,13 +21,14 @@ void check(int result, std::string_view operation) {
 struct PcmCloser {
     void operator()(snd_pcm_t *pcm) const noexcept { snd_pcm_close(pcm); }
 };
-class AlsaSource final : public PcmSource {
+class AlsaPcm {
   public:
-    explicit AlsaSource(const AudioConfig &config) {
+    AlsaPcm(const std::string &device, int sample_rate, Channels channels,
+            snd_pcm_stream_t stream)
+        : capture_(stream == SND_PCM_STREAM_CAPTURE) {
         snd_pcm_t *raw = nullptr;
-        check(snd_pcm_open(&raw, config.device_name.c_str(),
-                           SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK),
-              "open capture PCM");
+        check(snd_pcm_open(&raw, device.c_str(), stream, SND_PCM_NONBLOCK),
+              capture_ ? "open capture PCM" : "open playback PCM");
         pcm_.reset(raw);
         snd_pcm_hw_params_t *params_raw = nullptr;
         check(snd_pcm_hw_params_malloc(&params_raw), "allocate hw params");
@@ -39,15 +41,12 @@ class AlsaSource final : public PcmSource {
         check(snd_pcm_hw_params_set_format(pcm_.get(), params.get(),
                                            SND_PCM_FORMAT_S16),
               "PCM16 format");
-        check(snd_pcm_hw_params_set_channels(
-                  pcm_.get(), params.get(),
-                  static_cast<unsigned>(config.channels)),
-              "channels=" +
-                  std::to_string(static_cast<unsigned>(config.channels)));
-        check(snd_pcm_hw_params_set_rate(
-                  pcm_.get(), params.get(),
-                  static_cast<unsigned>(config.sample_rate_hz), 0),
-              "exact sample rate=" + std::to_string(config.sample_rate_hz));
+        check(snd_pcm_hw_params_set_channels(pcm_.get(), params.get(),
+                                             static_cast<unsigned>(channels)),
+              "channels=" + std::to_string(static_cast<unsigned>(channels)));
+        check(snd_pcm_hw_params_set_rate(pcm_.get(), params.get(),
+                                         static_cast<unsigned>(sample_rate), 0),
+              "exact sample rate=" + std::to_string(sample_rate));
         unsigned period_us = 20000;
         unsigned buffer_us = 200000;
         check(snd_pcm_hw_params_set_period_time_near(pcm_.get(), params.get(),
@@ -57,16 +56,16 @@ class AlsaSource final : public PcmSource {
                                                      &buffer_us, nullptr),
               "buffer time");
         check(snd_pcm_hw_params(pcm_.get(), params.get()), "apply hw params");
-        unsigned rate = 0, channels = 0;
+        unsigned rate = 0, actual_channels = 0;
         snd_pcm_format_t format;
         check(snd_pcm_hw_params_get_rate(params.get(), &rate, nullptr),
               "get rate");
-        check(snd_pcm_hw_params_get_channels(params.get(), &channels),
+        check(snd_pcm_hw_params_get_channels(params.get(), &actual_channels),
               "get channels");
         check(snd_pcm_hw_params_get_format(params.get(), &format),
               "get format");
-        if (rate != static_cast<unsigned>(config.sample_rate_hz) ||
-            channels != static_cast<unsigned>(config.channels) ||
+        if (rate != static_cast<unsigned>(sample_rate) ||
+            actual_channels != static_cast<unsigned>(channels) ||
             format != SND_PCM_FORMAT_S16)
             throw std::runtime_error(
                 "audio ALSA: negotiated PCM format differs from request");
@@ -80,18 +79,14 @@ class AlsaSource final : public PcmSource {
                                        descriptor_count_),
               "poll descriptors");
     }
-    void begin() override {
-        check(snd_pcm_prepare(pcm_.get()), "prepare capture");
-        check(snd_pcm_start(pcm_.get()), "start capture");
+    snd_pcm_t *get() const noexcept { return pcm_.get(); }
+
+    static snd_pcm_uframes_t boundedFrames(std::size_t frames) {
+        return std::min(frames,
+                        static_cast<std::size_t>(
+                            std::numeric_limits<snd_pcm_sframes_t>::max()));
     }
-    void finish() override { check(snd_pcm_drop(pcm_.get()), "drop capture"); }
-    long read(std::int16_t *destination, std::size_t frames) override {
-        const auto bounded = std::min(
-            frames, static_cast<std::size_t>(
-                        std::numeric_limits<snd_pcm_sframes_t>::max()));
-        return snd_pcm_readi(pcm_.get(), destination, bounded);
-    }
-    bool wait(int stop_fd, int timeout_ms) override {
+    bool wait(int stop_fd, int timeout_ms) {
         for (auto &descriptor : descriptors_)
             descriptor.revents = 0;
         descriptors_.back() = pollfd{stop_fd, POLLIN, 0};
@@ -110,17 +105,68 @@ class AlsaSource final : public PcmSource {
               "poll revents");
         if (events & (POLLERR | POLLHUP | POLLNVAL))
             throw std::runtime_error(
-                "audio ALSA: capture poll reported device failure");
-        return (events & POLLIN) != 0;
+                capture_ ? "audio ALSA: capture poll reported device failure"
+                         : "audio ALSA: playback poll reported device failure");
+        return (events & (capture_ ? POLLIN : POLLOUT)) != 0;
     }
 
   private:
     std::unique_ptr<snd_pcm_t, PcmCloser> pcm_;
+    const bool capture_;
     unsigned descriptor_count_ = 0;
     std::vector<pollfd> descriptors_;
+};
+
+class AlsaSource final : public PcmSource {
+  public:
+    explicit AlsaSource(const AudioConfig &config)
+        : pcm_(config.device_name, config.sample_rate_hz, config.channels,
+               SND_PCM_STREAM_CAPTURE) {}
+
+    void begin() override {
+        check(snd_pcm_prepare(pcm_.get()), "prepare capture");
+        check(snd_pcm_start(pcm_.get()), "start capture");
+    }
+    void finish() override { check(snd_pcm_drop(pcm_.get()), "drop capture"); }
+    long read(std::int16_t *destination, std::size_t frames) override {
+        return snd_pcm_readi(pcm_.get(), destination,
+                             AlsaPcm::boundedFrames(frames));
+    }
+    bool wait(int stop_fd, int timeout_ms) override {
+        return pcm_.wait(stop_fd, timeout_ms);
+    }
+
+  private:
+    AlsaPcm pcm_;
+};
+
+class AlsaSink final : public PcmSink {
+  public:
+    explicit AlsaSink(const PlaybackConfig &config)
+        : pcm_(config.device_name, config.sample_rate_hz, config.channels,
+               SND_PCM_STREAM_PLAYBACK) {}
+
+    void prepare() override {
+        check(snd_pcm_prepare(pcm_.get()), "prepare playback");
+    }
+    long write(const std::int16_t *samples, std::size_t frames) override {
+        return snd_pcm_writei(pcm_.get(), samples,
+                              AlsaPcm::boundedFrames(frames));
+    }
+    void waitWritable(int stop_fd, int timeout_ms) override {
+        pcm_.wait(stop_fd, timeout_ms);
+    }
+    int drain() override { return snd_pcm_drain(pcm_.get()); }
+    void drop() override { check(snd_pcm_drop(pcm_.get()), "drop playback"); }
+
+  private:
+    AlsaPcm pcm_;
 };
 } // namespace
 std::unique_ptr<PcmSource> makeAlsaSource(const AudioConfig &config) {
     return std::make_unique<AlsaSource>(config);
+}
+std::unique_ptr<PcmSink> makeAlsaSink(const PlaybackConfig &config) {
+    return std::make_unique<AlsaSink>(config);
 }
 } // namespace smart_home::audio::detail

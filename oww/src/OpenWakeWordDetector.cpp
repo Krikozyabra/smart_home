@@ -177,7 +177,16 @@ struct OpenWakeWordDetector::Impl {
               classifier,
               {1, static_cast<std::int64_t>(context_frames), EmbeddingSize},
               {}) {
+        reset();
+        logging::log(logging::Level::Info, "oww",
+                     "OpenWakeWord detector initialized");
+    }
+
+    void reset() {
+        std::fill_n(mel_tensors.input(), FrameSamples + OverlapSamples, 0.0f);
         std::fill_n(embedding_tensors.input(), MelRows * MelBins, 1.0f);
+        std::fill_n(classifier_tensors.input(), context_frames * EmbeddingSize,
+                    0.0f);
         // Deterministic silent history replaces upstream's random initial
         // history. Fill the complete mel window and then the complete
         // classifier window.
@@ -185,8 +194,6 @@ struct OpenWakeWordDetector::Impl {
         for (std::size_t i = 0;
              i < (MelRows + MelStep - 1) / MelStep + context_frames; ++i)
             process(silence.data());
-        logging::log(logging::Level::Info, "oww",
-                     "OpenWakeWord detector initialized");
     }
 
     float process(const std::int16_t *pcm_frame) {
@@ -252,6 +259,15 @@ float OpenWakeWordDetector::processFrame(const std::int16_t *pcm_frame) {
         return impl_->process(pcm_frame);
     } catch (const Ort::Exception &error) {
         throw std::runtime_error(std::string("OWW ONNX inference failed: ") +
+                                 error.what());
+    }
+}
+
+void OpenWakeWordDetector::reset() {
+    try {
+        impl_->reset();
+    } catch (const Ort::Exception &error) {
+        throw std::runtime_error(std::string("OWW ONNX reset failed: ") +
                                  error.what());
     }
 }

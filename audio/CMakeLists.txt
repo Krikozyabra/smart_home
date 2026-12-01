@@ -3,8 +3,10 @@ find_package(Threads REQUIRED)
 
 add_library(smart_home_audio STATIC
     src/AudioConfig.cpp
-    src/AlsaSource.cpp
-    src/AlsaAudioCapture.cpp)
+    src/PlaybackConfig.cpp
+    src/AlsaPcm.cpp
+    src/AlsaAudioCapture.cpp
+    src/AlsaAudioPlayback.cpp)
 add_library(SmartHome::Audio ALIAS smart_home_audio)
 target_include_directories(smart_home_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(smart_home_audio PUBLIC cxx_std_17)

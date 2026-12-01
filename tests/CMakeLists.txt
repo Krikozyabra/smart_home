@@ -298,7 +298,7 @@ if(TARGET SmartHome::Nlu)
     endif()
 endif()
 
-foreach(suite Config Capture Buffer Concurrency)
+foreach(suite Config Capture Buffer Concurrency Playback)
     string(TOLOWER "${suite}" suite_lower)
     set(target "audio_${suite_lower}_tests")
     add_executable(${target} Audio${suite}Tests.cpp)
@@ -311,6 +311,16 @@ endforeach()
 target_link_libraries(audio_concurrency_tests PRIVATE SmartHome::Logging spdlog::spdlog)
 # Header-only format compatibility check; Audio itself has no OWW dependency.
 target_include_directories(audio_config_tests PRIVATE ${PROJECT_SOURCE_DIR}/oww/include)
+
+if(TARGET SmartHome::Voice)
+    add_executable(voice_tests VoiceTests.cpp)
+    target_link_libraries(voice_tests PRIVATE SmartHome::Voice Threads::Threads)
+    set_target_properties(voice_tests PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(voice_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME voice_tests COMMAND voice_tests)
+    set_tests_properties(voice_tests PROPERTIES TIMEOUT 30)
+endif()
 
 set(SMART_HOME_AUDIO_TEST_DEVICE "" CACHE STRING "Explicit capture PCM for optional hardware tests")
 if(SMART_HOME_AUDIO_TEST_DEVICE)

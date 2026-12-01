@@ -263,6 +263,17 @@ void lifetimeAndSoak() {
         checkScore(second.processFrame(PcmFrame{}),
                    0.5f); // Independent stream history.
     }
+    // The streaming interface must restore silent history even after the
+    // model files have been removed.
+    IOpenWakeWord &stream = first;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        stream.reset();
+        Reference fresh;
+        for (int i = 0; i < 32; ++i) {
+            frame.fill(static_cast<std::int16_t>(1000 - i * 113));
+            checkScore(stream.processFrame(frame), fresh.process(frame));
+        }
+    }
 }
 
 } // namespace

@@ -1,6 +1,6 @@
 # План реализации модуля voice
 
-Статус: план составлен; реализация ещё не начата.
+Статус: реализация готова к отдельной аппаратной проверке.
 Основание: [spec.md](spec.md), [design.md](design.md), `AGENTS.md`.
 Целевая платформа — Linux, Raspberry Pi 4b 8/120 (SD-card), CMake 3.20+, публичный API C++17.
 
@@ -25,25 +25,25 @@
 ## 2. Последовательность работ (Work Breakdown Structure)
 
 ### Шаг 1: Предварительные зависимости
-- [ ] 1.1. Реализовать расширение `audio` (`AM-004`: `IAudioPlayback`, `AlsaAudioPlayback`).
-- [ ] 1.2. Реализовать расширение `oww` (`OWW-006`: `IOpenWakeWord::reset()`).
-- [ ] 1.3. Реализовать модуль `nlu` (`SmartHome::Nlu`).
+- [x] 1.1. Реализовать расширение `audio` (`AM-004`: `IAudioPlayback`, `AlsaAudioPlayback`).
+- [x] 1.2. Реализовать расширение `oww` (`OWW-006`: `IOpenWakeWord::reset()`).
+- [x] 1.3. Реализовать модуль `nlu` (`SmartHome::Nlu`).
 
 ### Шаг 2: Каркас модуля `voice` и CMake
-- [ ] 2.1. Создать `voice/CMakeLists.txt` (`SmartHome::Voice`, флаг `SMART_HOME_BUILD_VOICE`, C++17, `-Wall -Wextra -Wpedantic`).
-- [ ] 2.2. Подключить `voice` в корневой `CMakeLists.txt` и добавить `voice` и `specs/voice` в `cmake/Docs.cmake`.
+- [x] 2.1. Создать `voice/CMakeLists.txt` (`SmartHome::Voice`, флаг `SMART_HOME_BUILD_VOICE`, C++17, `-Wall -Wextra -Wpedantic`).
+- [x] 2.2. Подключить `voice` в корневой `CMakeLists.txt` и добавить `voice` и `specs/voice` в `cmake/Docs.cmake`.
 
 ### Шаг 3: Публичные заголовки и внутренние компоненты
-- [ ] 3.1. Создать `voice/include/voice/VoiceConfig.h` и `voice/src/VoiceConfig.cpp`.
-- [ ] 3.2. Создать `voice/include/voice/VoiceTypes.h` (состояния и события `EventBus`).
-- [ ] 3.3. Создать `voice/include/voice/VoicePipeline.h` с русской Doxygen-документацией (включая `completeTurn`, `setAmbiguityPolicy`, `speak`).
-- [ ] 3.4. Реализовать `VadStateMachine.h/.cpp` (буфер предзаписи, оценка RMS 80 мс кадра, подтверждение `vad_onset_frames`, счётчик тишины `vad_silence_hangover_ms`, жёсткий лимит `max_utterance_seconds`).
-- [ ] 3.5. Реализовать `TtsPhraseCache.h/.cpp` и `VoicePipeline.cpp` (два рабочих потока, полудуплексная блокировка со сбросом кольца и `post_playback_guard_ms`, взаимодействие с `Reactor`/`EventBus`, безопасный `stop()`).
+- [x] 3.1. Создать `voice/include/voice/VoiceConfig.h` и `voice/src/VoiceConfig.cpp`.
+- [x] 3.2. Создать `voice/include/voice/VoiceTypes.h` (состояния и события `EventBus`).
+- [x] 3.3. Создать `voice/include/voice/VoicePipeline.h` с русской Doxygen-документацией (включая `completeTurn`, `setAmbiguityPolicy`, `speak`).
+- [x] 3.4. Реализовать `VadStateMachine.h/.cpp` (буфер предзаписи, оценка RMS 80 мс кадра, подтверждение `vad_onset_frames`, счётчик тишины `vad_silence_hangover_ms`, жёсткий лимит `max_utterance_seconds`).
+- [x] 3.5. Реализовать `TtsPhraseCache.h/.cpp` и `VoicePipeline.cpp` (два рабочих потока, полудуплексная блокировка со сбросом кольца и `post_playback_guard_ms`, взаимодействие с `Reactor`/`EventBus`, безопасный `stop()`).
 
 ### Шаг 4: Автоматические тесты
-- [ ] 4.1. Создать `tests/VoiceTests.cpp` с детерминированными фейковыми реализациями всех зависимостей (`IAudioCapture`, `IAudioPlayback`, `IOpenWakeWord`, `ISttRecognizer`, `INluEngine`, `ITtsSynthesizer`).
-- [ ] 4.2. Зарегистрировать `voice_tests` в `tests/CMakeLists.txt` с тайм-аутом CTest.
-- [ ] 4.3. Выполнить прогон под ThreadSanitizer и AddressSanitizer/UBSan.
+- [x] 4.1. Создать `tests/VoiceTests.cpp` с детерминированными фейковыми реализациями всех зависимостей (`IAudioCapture`, `IAudioPlayback`, `IOpenWakeWord`, `ISttRecognizer`, `INluEngine`, `ITtsSynthesizer`).
+- [x] 4.2. Зарегистрировать `voice_tests` в `tests/CMakeLists.txt` с тайм-аутом CTest.
+- [x] 4.3. Выполнить прогон под ThreadSanitizer и AddressSanitizer/UBSan.
 
 ---
 
@@ -61,3 +61,8 @@ git diff --check
 ```
 
 - Проверка на реальном микрофоне, динамике, моделях (`nafanya.onnx`, `GigaAM-v3`, `Silero`, `rubert-tiny2` / `Qwen2.5-0.5B`) и измерение CPU/RAM/задержек на Raspberry Pi 4b выполняются отдельно после сборки.
+
+В сборке с Voice, STT, NLU и TTS прошли все 42 теста CTest. `voice_tests`
+и `audio_playback_tests` прошли по 12 повторных запусков и прогоны под
+ASan/UBSan и TSan. Цель `docs`, проверка форматирования и `git diff --check`
+завершились успешно.

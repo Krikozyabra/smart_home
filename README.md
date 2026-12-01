@@ -786,6 +786,31 @@ const auto result = engine.interpret("Нафаня, включи лампу в �
 При ответе на уточнение передайте `ClarifyAction::pending` в следующий вызов.
 [Форматы моделей, эталонов и запуск измерений](specs/nlu/design.md#7-модели-и-измерения)
 
+## Асинхронный голосовой конвейер
+
+`SmartHome::Voice` объединяет ALSA, OWW, STT, NLU и TTS. Динамический VAD
+записывает речь до паузы или лимита PCM. После озвученного вопроса уточнения
+следующий ответ принимается без повторного ключевого слова.
+
+```sh
+cmake -B build -S . -DSMART_HOME_BUILD_VOICE=ON \
+  -DSMART_HOME_BUILD_STT=ON -DSMART_HOME_BUILD_NLU=ON -DSMART_HOME_BUILD_TTS=ON
+cmake --build build --target voice_tests audio_playback_tests -j 4
+ctest --test-dir build -R '^(voice_tests|audio_playback_tests)$' --output-on-failure
+```
+
+Для сборки используйте SDK, описанные в разделах STT и NLU. Тесты
+конвейера используют подставные модели и аудиоустройства.
+
+Приложение создаёт `VoicePipeline` с явными ссылками на модели, захват
+16000 Гц Mono по 80 мс, монофонический выход на частоте TTS, `Reactor` и
+`EventBus`. Перед запуском цикла реактора `start()` готовит кэш стандартных
+фраз и запускает захват. Обработчик `VoiceTurnCompletedEvent` завершает ход
+вызовом `completeTurn()`. Для уточнения он передаёт `ClarifyAction::pending`
+в `setPendingClarification()` перед озвучиванием вопроса. `stop()` прерывает
+захват и воспроизведение и дожидается начатого инференса.
+[Контракт голосового конвейера](specs/voice/spec.md)
+
 ## Проверка голосового тракта OWW → STT → TTS
 
 После сообщения `Waiting for the wake word` скажите «Нафаня». Дождитесь
