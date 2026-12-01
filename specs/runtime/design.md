@@ -13,7 +13,14 @@ Runtime собирает приложение в `src/main.cpp`. Отдельн�
 
 Текущий сценарий объединяет обнаружение, инвентарь, фабрики и реестры,
 управление устройствами через консоль, онтологию, persistence и logging.
-MQTT, audio, OWW и обработка текста не подключаются.
+MQTT, audio, OWW, STT, TTS, NLU и `voice` на этом этапе не подключаются.
+При дальнейшем подключении `SmartHome::Voice` и `SmartHome::Nlu` именно `runtime`
+отвечает за исполнение `NluResult::actions` (включая запуск `DiscoveryService::scanOnce()`
+для `AddDeviceRequestAction` и опциональное назначение `preferred_room_id` новым устройствам),
+одну общую резервацию `SaveWorker` на ход, обновление `HomeContextSnapshot` (`topology_revision`/
+`state_revision`) и вербализацию итогового ответа кириллицей без цифр и латиницы перед передачей
+в `VoicePipeline::completeTurn()` (поскольку встроенный словарь `SileroTtsSynthesizer` отбрасывает
+цифры и латиницу, а фактический статус команд и сохранения известен только после `Reactor`).
 
 RT-001 означает обслуживание событий при ожидании ввода и фоновой работе.
 Постоянная загрузка ядра на 100% и CPU affinity не нужны.

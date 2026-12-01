@@ -10,13 +10,13 @@
 
 Модуль `SmartHome::Voice` оркестрирует непрерывный голосовой конвейер на базе существующих независимых библиотек:
 - вход звука: `audio::IAudioCapture`;
-- ключевое слово: `oww::IOpenWakeWord`;
+- ключевое слово: `oww::IOpenWakeWord` (включая `reset()` из `OWW-006`);
 - распознавание речи: `stt::ISttRecognizer`;
 - понимание запроса: `nlu::INluEngine`;
-- синтез и вывод звука: `tts::ITtsSynthesizer` и `audio::IAudioPlayback`;
+- синтез и вывод звука: `tts::ITtsSynthesizer` и `audio::IAudioPlayback` (`AM-004`);
 - связь с основным циклом: `events::Reactor` и `events::EventBus`.
 
-Модуль **не** владеет `CommandDispatcher`, `DeviceManager`, `IOntologyStorage` и `SaveWorker`. Все решения NLU передаются в основной поток реактора событиями, а приложение возвращает ответы для озвучивания.
+Модуль **не** владеет `CommandDispatcher`, `DeviceManager`, `IOntologyStorage` и `SaveWorker`. Все решения NLU передаются в основной поток реактора событиями, а `runtime` исполняет команды, формирует итоговый ответ кириллицей и завершает ход через `completeTurn()`.
 
 ---
 
@@ -38,7 +38,7 @@ voice/
 ```
 
 - Пространство имён: `smart_home::voice`.
-- Статическая библиотека `smart_home_voice` (`SmartHome::Voice`), опция `SMART_HOME_BUILD_VOICE` (по умолчанию `OFF`).
+- Статическая библиотека `smart_home_voice` (`SmartHome::Voice`), опция CMake `SMART_HOME_BUILD_VOICE` (по умолчанию `OFF`).
 - Зависимости `PUBLIC`: `SmartHome::Audio`, `SmartHome::Oww`, `SmartHome::Stt`, `SmartHome::Nlu`, `SmartHome::Tts`, `SmartHome::Events`.
 - Зависимости `PRIVATE`: `SmartHome::Logging`.
 - Сторонние типы (ALSA, ONNX Runtime, `sherpa-onnx`, `llama.cpp`) полностью изолированы внутри соответствующих модулей и не попадают в `voice/include/voice/`.
@@ -50,17 +50,17 @@ voice/
 ```mermaid
 stateDiagram-v2
     [*] --> Stopped
-    Stopped --> ListeningWakeWord : start()
+    Stopped --> ListeningWakeWord : start() + validate formats + cache TTS
     ListeningWakeWord --> WaitingSpeechOnset : OWW >= wake_threshold
-    WaitingSpeechOnset --> CapturingSpeech : VAD начало речи (перенос pre-roll)
+    WaitingSpeechOnset --> CapturingSpeech : VAD >= vad_onset_frames (перенос pre-roll)
     WaitingSpeechOnset --> ListeningWakeWord : vad_onset_timeout_ms (речи нет)
     CapturingSpeech --> ProcessingTurn : тишина vad_silence_hangover_ms ИЛИ max_utterance_seconds
-    ProcessingTurn --> Speaking : пустой STT (кэш) или reply от Reactor
-    ProcessingTurn --> ListeningWakeWord : тихий ход без ответа
-    Speaking --> WaitingClarifyOnset : конец playback (expect_clarification == true)
-    Speaking --> ListeningWakeWord : конец playback (обычный)
-    WaitingClarifyOnset --> CapturingSpeech : VAD начало ответа (и дальше >5 с до паузы)
-    WaitingClarifyOnset --> ListeningWakeWord : clarify_listen_timeout_ms (тайм-аут -> ClarifyCancelledEvent)
+    ProcessingTurn --> Speaking : пустой STT (кэш) ИЛИ completeTurn(turn_id, reply != "")
+    ProcessingTurn --> ListeningWakeWord : completeTurn(reply == "") ИЛИ turn_response_timeout_ms
+    Speaking --> WaitingClarifyOnset : очередь playback пуста && expect_clarification
+    Speaking --> ListeningWakeWord : очередь playback пуста && !expect_clarification
+    WaitingClarifyOnset --> CapturingSpeech : VAD >= vad_onset_frames (и дальше >5 с до паузы)
+    WaitingClarifyOnset --> ListeningWakeWord : clarify_listen_timeout_ms (-> VoiceClarifyTimedOutEvent)
     ListeningWakeWord --> Stopped : stop()
     WaitingSpeechOnset --> Stopped : stop()
     CapturingSpeech --> Stopped : stop()
@@ -71,7 +71,7 @@ stateDiagram-v2
 
 ### Поведение VAD при длинной речи (> 5 секунд)
 1. При переходе в `WaitingSpeechOnset` или `WaitingClarifyOnset` запускается таймер ожидания **начала** речи (`5000` мс по умолчанию).
-2. Как только энергия кадра (80 мс) превышает порог начала речи (с проверкой нескольких последовательных кадров во избежание щелчков), автомат переходит в `CapturingSpeech` и добавляет буфер предзаписи (`240` мс).
+2. Как только RMS кадра (80 мс, `pcm / 32768.0f`) превышает `vad_energy_threshold` на протяжении `vad_onset_frames` последовательных кадров (по умолчанию 2 кадра = 160 мс для отсечения щелчков), автомат переходит в `CapturingSpeech` и добавляет буфер предзаписи (`240` мс).
 3. В состоянии `CapturingSpeech` 5-секундное ограничение **не действует**: запись продолжается, пока пользователь говорит, до наступления `vad_silence_hangover_ms` (`800` мс) непрерывной тишины либо до жёсткого потолка RAM `max_utterance_seconds` (`30` с = `960` КиБ PCM16).
 
 ---
@@ -86,24 +86,28 @@ sequenceDiagram
     participant Play as Playback Worker
 
     Cap->>Cap: IAudioCapture::snapshot() -> OWW -> VAD -> STT -> NLU
-    Cap->>Bus: reactor.post(bus, VoiceTurnCompletedEvent{nlu_result, transcript})
-    Note over Bus: Main выполняет команды/онтологию,<br/>сохраняет снимок и обновляет HomeContextSnapshot
-    Bus->>Play: speak(reply_text, expect_clarification)
-    Play->>Cap: setEchoGuard(true) [полудуплекс]
+    Cap->>Bus: reactor.post(bus, VoiceTurnCompletedEvent{turn_id, nlu_result, transcript})
+    Note over Cap: Ждёт completeTurn(turn_id) с тайм-аутом turn_response_timeout_ms
+    Note over Bus: Main выполняет команды/онтологию,<br/>сохраняет снимок, обновляет HomeContextSnapshot<br/>и формирует ответ кириллицей
+    Bus->>Play: completeTurn(turn_id, reply_text, expect_clarification)
+    Play->>Cap: setEchoGuard(true) [полудуплекс на всю очередь]
     Play->>Play: Взять из TtsPhraseCache или ITtsSynthesizer::synthesize()
     Play->>Play: IAudioPlayback::play(...)
-    Play->>Cap: setEchoGuard(false) + запрос сброса OWW/sequence
+    Note over Play: Очередь playback пуста
+    Play->>Cap: setEchoGuard(false)
+    Cap->>Cap: snapshot() -> skip до last_sequence + post_playback_guard_ms -> oww.reset()
     alt expect_clarification == true
-        Play->>Cap: Перейти в WaitingClarifyOnset (без OWW)
+        Cap->>Cap: Перейти в WaitingClarifyOnset (без OWW)
     else обычный ответ
-        Play->>Cap: Вернуться в ListeningWakeWord
+        Cap->>Cap: Вернуться в ListeningWakeWord
     end
 ```
 
-- **Поток 1 (`Capture/AI Worker`)**: единственный последовательный потребитель `IAudioCapture::snapshot()`, `IOpenWakeWord`, `ISttRecognizer` и `INluEngine`. Хранит локальную копию `HomeContextSnapshot` и `PendingClarification`, обновляемую через потокобезопасный слот из основного потока.
-- **Поток 2 (`Playback Worker`)**: единственный последовательный потребитель `ITtsSynthesizer` и `IAudioPlayback`, обслуживающий очередь ответов и `TtsPhraseCache`.
-- **Полудуплекс**: пока активен флаг `echo_guard`, поток захвата пропускает поступающие кадры без вызова `IOpenWakeWord::processFrame()` и VAD; по завершении воспроизведения сбрасывает контекст детектора (пересозданием или сбросом состояния) и начинает с актуального номера `sequence`.
-- **Кэш коротких фраз**: на `start()` (или при инициализации) заранее синтезирует фразы из `VoiceConfig::cached_phrases` (например, `«Готово.»`, `«Сохранено.»`, `«Я не рассл+ышал.»`), полностью убирая задержку Silero TTS на частых коротких подтверждениях.
+- **Поток 1 (`Capture/AI Worker`)**: единственный последовательный потребитель `IAudioCapture::snapshot()`, `IOpenWakeWord`, `ISttRecognizer` и `INluEngine`. Хранит локальную копию `HomeContextSnapshot`, `PendingClarification` и `AmbiguityPolicy`, обновляемые через потокобезопасные слоты из основного потока. Между снимками использует прерываемое ожидание по `condition_variable` с интервалом `frame_duration / 2` и проверяет `capture.rethrowIfFailed()`.
+- **Поток 2 (`Playback Worker`)**: единственный последовательный потребитель `ITtsSynthesizer` и `IAudioPlayback`, обслуживающий очередь ответов и `TtsPhraseCache`. `echo_guard` остаётся активным на всём протяжении непустой очереди.
+- **Полудуплексный сброс кольца**: пока активен `echo_guard`, поток захвата не подаёт кадры в `IOpenWakeWord::processFrame()` и VAD. Когда очередь воспроизведения пустеет и `echo_guard` снимается, `Capture/AI Worker` делает актуальный `capture.snapshot()`, перематывает ожидаемый `next_sequence` на `last_sequence + 1` (без генерации ошибки пропуска), выдерживает `post_playback_guard_ms` (`160` мс по умолчанию) для затухания эха и вызывает `wake_word.reset()`.
+- **Кэш коротких фраз**: при `start()` заранее синтезирует фразы из `VoiceConfig::cached_phrases` (по умолчанию `«Я не рассл+ышал.»`), убирая задержку Silero TTS на частых ответах.
+- **Быстрое завершение (`stop()`)**: вызывает `playback_.stop()` (`AM-004`) и `capture_.stopContinuous()`, будит оба потока через `condition_variable` и выполняет `join()`.
 
 ---
 
@@ -117,10 +121,12 @@ sequenceDiagram
 - Класс `VoicePipeline`:
   - `VoicePipeline(VoiceConfig, audio::IAudioCapture&, audio::IAudioPlayback&, oww::IOpenWakeWord&, stt::ISttRecognizer&, nlu::INluEngine&, tts::ITtsSynthesizer&, events::Reactor&, events::EventBus&);`
   - `void start();`
-  - `void stop() noexcept;` (идемпотентно; будит capture/playback и выполняет `join()`)
+  - `void stop() noexcept;` (идемпотентно; вызывает `playback_.stop()` и `capture_.stopContinuous()`, будит потоки и выполняет `join()`)
   - `void updateHomeContext(nlu::HomeContextSnapshot snapshot);`
   - `void setPendingClarification(std::optional<nlu::PendingClarification> pending);`
-  - `void speak(std::string text, bool expect_clarification = false);`
+  - `void setAmbiguityPolicy(nlu::AmbiguityPolicy policy);`
+  - `void completeTurn(std::uint64_t turn_id, std::string reply_text, bool expect_clarification = false);`
+  - `void speak(std::string text);` (внешнее объявление без входа в `WaitingClarifyOnset`)
   - `VoiceState state() const noexcept;`
 
 ---
@@ -129,4 +135,4 @@ sequenceDiagram
 
 - `tests/VoiceTests.cpp` использует подставные (mock/fake) реализации `IAudioCapture`, `IAudioPlayback`, `IOpenWakeWord`, `ISttRecognizer`, `INluEngine`, `ITtsSynthesizer` и настоящий `events::Reactor` + `events::EventBus`.
 - Синхронизация потоков в тестах выполняется через `std::condition_variable`, промисы и `Reactor::step()`, без произвольных `sleep`.
-- Проверяются: короткая фраза <5 с (раннее завершение по тишине), длинная фраза >5 с (запись до паузы), отсечка по `max_utterance_seconds`, таймаут ожидания речи, `Clarify` с длинным ответом >5 с и с таймаутом отмены, попадание в кэш TTS, полудуплексное подавление кадров при воспроизведении, проброс ошибок в `VoiceErrorEvent` и `stop()`.
+- Проверяются: несовместимость форматов аудио в `start()`, короткая фраза <5 с (раннее завершение по тишине), длинная фраза >5 с (запись до паузы), отсечка по `max_utterance_seconds`, таймаут ожидания речи, `turn_id`-рукопожатие и `turn_response_timeout_ms`, `Clarify` с длинным ответом >5 с, пустым STT и таймаутом отмены (`VoiceClarifyTimedOutEvent`), попадание в кэш TTS, полудуплексный сброс буферизованных кадров и вызов `wake_word.reset()`, проброс ошибок в `VoiceErrorEvent` и быстрый `stop()` с прерыванием воспроизведения.

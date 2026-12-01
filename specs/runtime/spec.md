@@ -116,8 +116,16 @@ group bathroom temperature_sensor temperature.get
 - Текущий этап объединяет devices, descriptors, drivers, registry, command,
   execution, storage, device_management, discovery, ontology, persistence, logging,
   [events](../events/spec.md), [platform](../platform/spec.md) и [cli](../cli/spec.md).
-- MQTT, audio, OWW и обработка текста пока не подключаются. Требование
+- MQTT, audio, OWW, STT, TTS, NLU и голосовой конвейер на текущем этапе не подключаются. Требование
   к будущим длительным задачам не означает реализацию ИИ на этом этапе.
+- *(Проектируемое расширение для подключения [nlu](../nlu/spec.md) и [voice](../voice/spec.md), не реализовано)*:
+  обработчик `VoiceTurnCompletedEvent` на потоке `Reactor` исполняет весь список `NluResult::actions`
+  как одну логическую операцию (резервирует один слот `SaveWorker` при наличии изменяющих действий,
+  выполняет `CommandDispatcher`, `DiscoveryService::scanOnce()` для `Scan`/`AddDeviceRequest`,
+  `graph.addRoom()`/`graph.assignDeviceToRoom()` и пересборку `HomeContextSnapshot` с раздельными
+  `topology_revision`/`state_revision`), формирует итоговый голосовой ответ чистой кириллицей
+  (с вербализацией чисел прописью и нормализацией латинских имён для `SileroTtsSynthesizer`)
+  и завершает голосовой ход вызовом `VoicePipeline::completeTurn(turn_id, reply_text, expect_clarification)`.
 - Диспетчеризацию и межпоточное пробуждение предоставляет `SmartHome::Events`.
   Формат поколений, проверку файлов, SQLite-свойства и фонового воркера
   предоставляет `SmartHome::Persistence`.

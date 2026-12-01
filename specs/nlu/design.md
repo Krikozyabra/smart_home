@@ -8,11 +8,11 @@
 
 ## 1. Цели и концепция двухступенчатого каскада (Way 6A)
 
-Модуль `SmartHome::Nlu` преобразует русскую UTF-8 фразу пользователя и неизменяемый снимок состояния дома `HomeContextSnapshot` в проверенный список типизированных действий `NluAction` и краткий ответ на русском языке.
+Модуль `SmartHome::Nlu` преобразует русскую UTF-8 фразу пользователя и неизменяемый снимок состояния дома `HomeContextSnapshot` в проверенный список типизированных действий `NluAction`. Итоговую фразу для озвучивания по результатам выполнения действий формирует `runtime`; сам модуль `nlu` генерирует текст только внутри `ClarifyAction::question` и `RejectAction::reason`.
 
 Чтобы минимизировать задержку ответа на Raspberry Pi 4b (ARM Cortex-A72, без AVX2 и ARMv8.2 dotprod):
-1. **Первая ступень (`Stage1FastRouter`)**: лёгкий квантованный ONNX-энкодер (`SmartHome::OnnxRuntime`) + детерминированный разбор русских числительных, цветов, комнат и имён устройств. Однозначные запросы высокой уверенности выполняются за десятки миллисекунд без запуска LLM.
-2. **Вторая ступень (`Stage2LlamaFallback`)**: компактная GGUF-модель (например, `Qwen2.5-0.5B-Instruct` `Q4_K_M`) через `llama.cpp` с **динамической GBNF-грамматикой** (исключающей синтаксические ошибки и выдуманные ID на уровне сэмплирования) и **кэшем KV-префикса** системного промпта и `HomeContextSnapshot`.
+1. **Первая ступень (`Stage1FastRouter`)**: лёгкий квантованный ONNX-энкодер (`SmartHome::OnnxRuntime`) + детерминированный разбор русских числительных, цветов, комнат и имён устройств. Однозначные запросы высокой уверенности выполняются за миллисекунды без запуска LLM.
+2. **Вторая ступень (`Stage2LlamaFallback`)**: компактная GGUF-модель (например, `Qwen2.5-0.5B-Instruct` `Q4_K_M`) через `llama.cpp` с **динамической GBNF-грамматикой** (исключающей синтаксические ошибки и выдуманные ID на уровне сэмплирования) и **кэшем KV-префикса** системного промпта и топологии `HomeContextSnapshot`.
 
 ---
 
@@ -50,16 +50,17 @@ nlu/
 
 ```mermaid
 flowchart LR
-    In["UTF-8 текст + HomeContextSnapshot + PendingClarification"] --> Norm["Нормализация текста и проверка UTF-8"]
+    In["UTF-8 текст + HomeContextSnapshot + PendingClarification"] --> Norm["Проверка UTF-8 + RussianTextNorm"]
     Norm --> Clar{"Есть PendingClarification?"}
     Clar -- Да --> SlotClar["Сопоставление ответа с кандидатами"]
-    Clar -- Нет --> S1["Ступень 1: ONNX-энкодер + разбор сущностей/чисел"]
-    SlotClar --> S1
+    SlotClar -- Совпало --> Val["ActionValidator + AmbiguityPolicy"]
+    SlotClar -- Смена темы --> S1["Ступень 1: ONNX-энкодер + разбор сущностей/чисел"]
+    Clar -- Нет --> S1
     S1 --> Gate{"Уверенность >= threshold и отрыв >= margin и 1 намерение?"}
-    Gate -- Да --> Val["ActionValidator + AmbiguityPolicy"]
-    Gate -- Нет --> S2["Ступень 2: llama.cpp + GBNF + KV-кэш снимка"]
+    Gate -- Да --> Val
+    Gate -- Нет --> S2["Ступень 2: llama.cpp + GBNF + KV-кэш topology_revision"]
     S2 --> Val
-    Val --> Out["NluResult (NluAction[], spoken_reply, stage, latency_ms)"]
+    Val --> Out["NluResult (NluAction[], stage, latency_ms)"]
 ```
 
 ---
@@ -78,14 +79,15 @@ enum class AmbiguityPolicy {
 };
 
 struct NluConfig {
-    std::string fast_model_path;
-    std::string fast_vocab_path;
-    std::string llm_model_path;
+    std::string fast_model_path;         ///< Квантованный ONNX-энкодер.
+    std::string fast_vocab_path;         ///< WordPiece vocab.txt.
+    std::string fast_intents_path;       ///< Файл эталонных фраз/прототипов намерений.
+    std::string llm_model_path;          ///< GGUF-модель для второй ступени.
     int num_threads = 2;                 ///< 1..4 для Raspberry Pi 4b.
     float fast_path_threshold = 0.78F;   ///< (0.0, 1.0].
     float fast_path_margin = 0.08F;      ///< [0.0, 1.0).
-    int context_tokens = 1024;           ///< >= 256.
-    int max_output_tokens = 128;         ///< 1..(context_tokens - 1).
+    int context_tokens = 1024;           ///< >= 512.
+    int max_output_tokens = 128;         ///< >= 1 и context_tokens - max_output_tokens >= 384.
     float temperature = 0.0F;            ///< [0.0, 2.0].
     AmbiguityPolicy ambiguity_policy = AmbiguityPolicy::Clarify;
 };
@@ -95,28 +97,34 @@ void validateConfig(const NluConfig &config);
 } // namespace smart_home::nlu
 ```
 
-### 4.2. Неизменяемый снимок и действия (`NluTypes.h`)
+### 4.2. Неизменяемый снимок, уточнение и действия (`NluTypes.h`)
 
 - `HomeContextSnapshot`:
-  - `std::uint64_t revision = 0;` — монотонный номер для инвалидации KV-кэша второй ступени;
+  - `std::uint64_t topology_revision = 0;` — монотонный номер структуры (комнаты, устройства, имена, привязки `room_id`, `ability_ids`); инвалидирует GBNF и KV-префикс второй ступени;
+  - `std::uint64_t state_revision = 0;` — монотонный номер значений свойств (`properties`); не сбрасывает KV-кэш топологии;
   - `std::vector<RoomSnapshot> rooms;` (`id`, `name`);
   - `std::vector<DeviceSnapshot> devices;` (`id`, `name`, `room_id`, `ability_ids`, `properties`).
-- `NluAction` (`std::variant`):
+- `PendingClarification`:
+  - `std::uint64_t clarification_id = 0;`
+  - `enum class Kind { TargetDevice, TargetRoom, OperationValue } kind = Kind::TargetDevice;`
+  - `std::string ability_id;`
+  - `std::string operation_id;`
+  - `std::vector<Value> arguments;`
+  - `std::vector<DeviceId> candidate_device_ids;`
+  - `std::vector<std::string> candidate_room_ids;`
+- `NluAction` (`std::variant`, состав первой итерации):
   - `DeviceOperationAction { DeviceId device_id; std::string operation_id; std::vector<Value> arguments; }`
-  - `GroupOperationAction { std::string room_id; std::string ability_id; std::string operation_id; std::vector<Value> arguments; }`
-  - `ReadStatusAction { std::optional<DeviceId> device_id; std::string room_id; std::string ability_id; }`
+  - `GroupOperationAction { std::string room_id; std::string ability_id; std::string operation_id; std::vector<Value> arguments; }` (`room_id.empty()` означает все комнаты с подходящими устройствами)
+  - `ReadStatusAction { std::optional<DeviceId> device_id; std::string room_id; std::string ability_id; }` (`ability_id.empty()` — все возможности; `device_id == nullopt && room_id.empty()` — сводка по дому)
   - `SystemAction { enum class Kind { Scan, Save } kind; }`
   - `SetAmbiguityPolicyAction { AmbiguityPolicy policy; }`
   - `AddOrUpdateRoomAction { std::string room_id; std::string name; }`
-  - `DeleteRoomAction { std::string room_id; }`
   - `AssignDeviceRoomAction { DeviceId device_id; std::string room_id; }`
-  - `UnassignDeviceRoomAction { DeviceId device_id; }`
-  - `RenameDeviceAction { DeviceId device_id; std::string new_name; }`
-  - `RemoveDeviceAction { DeviceId device_id; }`
-  - `AddDeviceRequestAction { std::string driver_id; std::string physical_id; std::string name; std::vector<std::string> capability_ids; }`
+  - `AddDeviceRequestAction { std::optional<std::string> preferred_room_id; std::optional<std::string> preferred_name; }` (запрос запуска сканирования для поиска и добавления нового устройства без указания `physical_id`/`driver_id`)
   - `ClarifyAction { std::string question; PendingClarification pending; }`
   - `RejectAction { std::string reason; }`
-- `NluResult`: `std::vector<NluAction> actions;`, `std::string spoken_reply;`, `NluStage used_stage;`, `std::uint64_t latency_ms;`.
+  - *(Отложено на 2-ю итерацию после `DM-007`/`DM-008` и `ST-010`/`ST-011`)*: `DeleteRoomAction`, `UnassignDeviceRoomAction`, `RenameDeviceAction`, `RemoveDeviceAction`.
+- `NluResult`: `std::vector<NluAction> actions;`, `NluStage used_stage;`, `std::uint64_t latency_ms;`.
 
 ### 4.3. Интерфейс и PIMPL (`INluEngine.h`, `CascadeNluEngine.h`)
 
@@ -125,39 +133,45 @@ void validateConfig(const NluConfig &config);
   - `virtual void setAmbiguityPolicy(AmbiguityPolicy policy) noexcept = 0;`
   - `virtual AmbiguityPolicy ambiguityPolicy() const noexcept = 0;`
 - `CascadeNluEngine final : public INluEngine`:
-  - Не копируется, перемещаем (`Impl` в `std::unique_ptr`), деструктор определён в `.cpp`.
+  - Не копируется, перемещаем (`Impl` в `std::unique_ptr`), деструктор определён в `.cpp`; обращение к перемещённому объекту безопасно (не падает в `ambiguityPolicy()` / `setAmbiguityPolicy()`).
   - Конструктор загружает и прогревает обе ступени; при ошибке загрузки/прогрева ресурсы освобождаются RAII.
 
 ---
 
 ## 5. Ключевые внутренние механизмы
 
-### 5.1. Первая ступень (`Stage1FastRouter`)
-- Токенизация UTF-8 (WordPiece / SentencePiece по `fast_vocab_path`) в заранее выделенные буферы.
-- Инференс ONNX Runtime на `num_threads`, L2-нормализованный эмбеддинг фразы, косинусное сходство с предвычисленными эталонами намерений (управление, чтение, правки комнат, переименование/удаление/перенос устройств, `scan`/`save`, смена `AmbiguityPolicy`).
+### 5.1. Нормализация (`RussianTextNorm`) и первая ступень (`Stage1FastRouter`)
+- `RussianTextNorm`:
+  - строгая проверка UTF-8 и приведение к нижнему регистру;
+  - удаление необязательного ведущего обращения к ассистенту (*«нафаня»*) и вводных слов (*«пожалуйста»*), которые часто попадают в начало записи через pre-roll VAD;
+  - разбор русских числительных прописью (*«семьдесят пять»* → `75`) и названий цветов в `Color`.
+- Токенизация UTF-8 по WordPiece (`fast_vocab_path`) в заранее выделенные буферы.
+- Сессия ONNX Runtime использует `allow_spinning = "0"` для `intra_op` и `inter_op`, `num_threads` потоков, L2-нормализованный эмбеддинг фразы и косинусное сходство с предвычисленными при загрузке эталонами из `fast_intents_path`.
 - Извлечение слотов из `HomeContextSnapshot`:
   - точное/морфологическое/нечёткое (расстояние Левенштейна) сопоставление с `rooms` и `devices`;
-  - разбор русских числительных и чисел (`0..100` для яркости, `0..255` для RGB), ключевых слов цветов и операций;
-  - разрешение коротких ответов при наличии `PendingClarification` (*«первую»*, *«обе»*, *«в гостиной»*).
+  - поддержка простых относительных команд яркости (например, *«ярче»* / *«тише»*) на основе текущего значения из `HomeContextSnapshot.devices[].properties`;
+  - прямое разрешение коротких ответов при наличии `PendingClarification` (*«первую»*, *«обе»*, *«в гостиной»*) до запуска классификатора; при несовпадении с кандидатами запрос передаётся в обычный каскад.
 - Эскалация во вторую ступень при уверенности `< fast_path_threshold`, отрыве `< fast_path_margin`, нескольких соединённых действиях или отсутствии распознанного намерения.
 
 ### 5.2. Вторая ступень (`Stage2LlamaFallback` + `GrammarBuilder`)
-- `GrammarBuilder` генерирует GBNF-грамматику по текущему `HomeContextSnapshot` (если `revision` изменилась): разрешены только реальные `room_id`, `device_id` и допустимые `operation_id`.
-- KV-кэш хранит префикс `[system prompt + compact HomeContextSnapshot]` для последней `revision`; новый запрос довычисляет только суффикс пользовательской фразы, резко сокращая время prefill на Raspberry Pi 4b.
+- `GrammarBuilder` генерирует компактную JSON-GBNF грамматику по `HomeContextSnapshot` (только при изменении `topology_revision`): разрешены только реальные `room_id`, `device_id` и допустимые `operation_id`, а для `AddOrUpdateRoomAction` и `AddDeviceRequestAction::preferred_name` допускаются безопасные непустые UTF-8 строки.
+- KV-кэш хранит префикс `[system prompt + compact topology]` для последней `topology_revision`; при каждом запросе довычисляется суффикс (актуальные значения `properties` при необходимости + фраза пользователя), что исключает полный prefill при частых обновлениях датчиков на Raspberry Pi 4b.
 - При неоднозначности, которую LLM не разрешила сама, применяется текущая `AmbiguityPolicy`.
 
 ### 5.3. Детерминированная проверка (`ActionValidator`)
-- Перепроверяет каждое действие обеих ступеней:
-  - наличие `device_id` и `room_id` в `HomeContextSnapshot`;
-  - наличие целевой возможности у устройства для `DeviceOperationAction`;
-  - попадание аргументов в границы `CapabilityCatalog` / `PropertyTag`;
-  - непустоту и отсутствие `NUL` в новых именах комнат и устройств.
-- При несоответствии действие отклоняется (переводится в `RejectAction` или отбрасывается с диагностикой).
+- Перепроверяет каждое действие обеих ступеней (включая результат разрешения `PendingClarification`) по текущему `HomeContextSnapshot` и `CapabilityCatalog`:
+  - `DeviceOperationAction`: существование `device_id`, наличие операции у устройства и попадание аргументов в `PropertyTag`;
+  - `GroupOperationAction`: существование непустого `room_id` (или пустой `room_id` для всех комнат), соответствие `operation_id` указанной `ability_id`, наличие хотя бы одного устройства с `ability_id` в области, корректность аргументов;
+  - `ReadStatusAction`: существование `device_id`/`room_id` (если заданы), существование непустой `ability_id` в `CapabilityCatalog` и наличие подходящих целей;
+  - `AddOrUpdateRoomAction`: непустые `room_id` и `name` без `NUL` (новый `room_id` не обязан существовать в снимке);
+  - `AssignDeviceRoomAction`: существование обоих концов (`device_id` и `room_id`) в снимке;
+  - `AddDeviceRequestAction`: при заданном `preferred_room_id` — существование комнаты; при заданном `preferred_name` — непустая строка без `NUL`.
+- При несоответствии действие переводится в `RejectAction` с объяснением причины на русском языке или отбрасывается с диагностикой.
 
 ---
 
 ## 6. Потокобезопасность и бюджет ресурсов на Raspberry Pi 4b
 
-- `CascadeNluEngine` не потокобезопасен для параллельных `interpret()`; вызовы выполняются последовательно из выделенного рабочего потока (например, в будущем модуле `voice`), а `HomeContextSnapshot` передаётся по значению.
+- `CascadeNluEngine` не потокобезопасен для параллельных вызовов `interpret()` и `setAmbiguityPolicy()`; все обращения сериализуются в рабочем потоке `Capture/AI Worker` модуля `voice`. `SetAmbiguityPolicyAction` применяется через потокобезопасный слот `VoicePipeline` без прямой гонки с `Reactor`.
 - Оценочное потребление RAM (требует подтверждения замерами `NluModelTests` на плате): ~30–120 МиБ для Stage 1 ONNX + ~350–500 МиБ для Stage 2 (`Qwen2.5-0.5B` `Q4_K_M` + KV-кэш).
 - Обработка ошибок: `invalid_argument` для невалидной конфигурации/UTF-8, `runtime_error` для сбоев загрузки/инференса моделей; логирование через `SmartHome::Logging` без сохранения текста пользовательских фраз по умолчанию.
