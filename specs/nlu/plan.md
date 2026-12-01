@@ -1,6 +1,6 @@
 # План реализации модуля nlu
 
-Статус — первая итерация реализована; запланированы исправления по итогам ревью кода (шаг 5). Замеры с обученными моделями на целевой плате выполняются отдельно.
+Статус — первая итерация и исправления по итогам ревью реализованы. Замеры с обученными моделями на целевой плате выполняются отдельно.
 Основание: [spec.md](spec.md), [design.md](design.md), `AGENTS.md`.
 Целевая платформа — Linux, Raspberry Pi 4b 8/120 (SD-card), CMake 3.20+, публичный API C++17.
 
@@ -48,11 +48,11 @@
 - [x] 4.3. Цели зарегистрированы в `tests/CMakeLists.txt`. `nlu_model_tests` регистрируется в CTest при заданных путях к моделям и данным.
 
 ### Шаг 5: Исправления по итогам ревью кода
-- [ ] 5.1. `RussianTextNorm`: сброс `quoted` при незакрытой кавычке в `parseRussianText()` и поддержка творительного падежа цветов (`-ым`/`-им`) в `spokenColor()`.
-- [ ] 5.2. `FastActions`: игнорирование цитируемых слов при поиске `roomNoun` в `roomEdit()` (`!word.quoted`) и добавление `"цветом"` в `descriptiveWord()`.
-- [ ] 5.3. `Clarification` и `ActionValidator`: сохранение ведущих предлогов (`в`/`во`/`на`) в свободных ответах `Kind::OperationValue` для `AddOrUpdateRoom`/`AddDeviceRequest`, явный отказ при отсутствии комнат в `AssignDeviceRoom` и запрет непустых `arguments` в `validPending()` при `Kind::OperationValue` и `Purpose::Operation`.
-- [ ] 5.4. `Stage2LlamaFallback`: маршрутизация логов `llama.cpp` через `llama_log_set` в `SmartHome::Logging` (уровни предупреждений и ошибок, подавление информационного/отладочного шума).
-- [ ] 5.5. `NluTests`: регрессионные тесты на незакрытые кавычки, творительный падеж цветов, цитируемые имена комнат со словом «комната», имена с ведущим предлогом при уточнении, многошаговое уточнение `TargetDevice -> OperationValue`, неоднозначность `ReadStatus`, пустой список комнат при `AssignDeviceRoom` и отклонение `Kind::OperationValue` с непустыми `arguments`.
+- [x] 5.1. `RussianTextNorm`: обработка незакрытой кавычки как разделителя в `parseRussianText()` и поддержка творительного падежа цветов (`-ым`/`-им`) в `spokenColor()`.
+- [x] 5.2. `FastActions`: игнорирование цитируемых слов при поиске `roomNoun` в `roomEdit()` (`!word.quoted`) и добавление `"цветом"` в `descriptiveWord()`.
+- [x] 5.3. `Clarification` и `ActionValidator`: сохранение ведущих предлогов (`в`/`во`/`на`) в свободных ответах `Kind::OperationValue` для `AddOrUpdateRoom`/`AddDeviceRequest`, явный отказ при отсутствии комнат в `AssignDeviceRoom` и запрет непустых `arguments` в `validPending()` при `Kind::OperationValue` и `Purpose::Operation`.
+- [x] 5.4. `Stage2LlamaFallback`: маршрутизация логов `llama.cpp` через `llama_log_set` в `SmartHome::Logging` (уровни предупреждений и ошибок, подавление информационного/отладочного шума).
+- [x] 5.5. `NluTests`: регрессионные тесты на незакрытые кавычки, творительный падеж цветов, цитируемые имена комнат со словом «комната», имена с ведущим предлогом при уточнении, многошаговое уточнение `TargetDevice -> OperationValue`, неоднозначность `ReadStatus`, пустой список комнат при `AssignDeviceRoom` и отклонение `Kind::OperationValue` с непустыми `arguments`.
 
 ### Вторая итерация (вне текущего объёма)
 - Расширение `NluAction` операциями удаления/переименования устройств и удаления/отвязки комнат после реализации `ST-010`/`ST-011`, `DM-007`/`DM-008`, `DeviceRegistry::remove()` и ослабления `validateGraph()` в `src/main.cpp`.
@@ -70,12 +70,14 @@ clang-format --dry-run --Werror nlu/include/nlu/*.h nlu/src/*.h nlu/src/*.cpp te
 git diff --check
 ```
 
-На Linux x86-64 `cmake --build` и `ctest --output-on-failure` прошли с
+После шага 5 на Linux x86-64 `cmake --build` и `ctest --output-on-failure` прошли с
 включёнными NLU и TTS и установленным SDK llama.cpp b6500, 38 из 38 тестов.
 `ctest -R '^nlu_tests$'` прошёл с ASan/UBSan и в отдельной сборке через
 `FetchContent` из локальной копии закреплённых исходников. Прямой запуск с
 синтетическими ONNX и GGUF проверил обе ступени через `CascadeNluEngine`
-при обновлении свойств и топологии. `clang-format --dry-run --Werror` и
+при обновлении свойств и топологии. При пороге `Trace` проверены передача
+предупреждений и ошибок `llama.cpp` и фильтрация информационных и отладочных
+сообщений SDK. `clang-format --dry-run --Werror` и
 `git diff --check` прошли. Цель `docs` собралась с предупреждением о ссылке
 на спецификацию `voice` из документации `runtime`.
 

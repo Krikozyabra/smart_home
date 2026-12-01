@@ -198,6 +198,9 @@ std::string utf8(std::u32string_view text) {
 
 RussianText parseRussianText(std::string_view text, bool strip_address) {
     RussianText parsed{text, {}, false};
+    const auto last_double_quote = text.rfind('"');
+    const auto last_guillemet = text.rfind("»");
+    const auto last_curly_quote = text.rfind("”");
     bool in_word = false;
     char32_t closing_quote = 0;
     for (std::size_t offset = 0; offset < text.size();) {
@@ -209,7 +212,11 @@ RussianText parseRussianText(std::string_view text, bool strip_address) {
             continue;
         }
         if (!closing_quote && (cp == U'"' || cp == U'«' || cp == U'“')) {
-            closing_quote = cp == U'«' ? U'»' : cp == U'“' ? U'”' : cp;
+            const auto last_close = cp == U'«'   ? last_guillemet
+                                    : cp == U'“' ? last_curly_quote
+                                                 : last_double_quote;
+            if (last_close != std::string_view::npos && last_close >= offset)
+                closing_quote = cp == U'«' ? U'»' : cp == U'“' ? U'”' : cp;
             in_word = false;
             continue;
         }
@@ -405,13 +412,16 @@ std::optional<Color> spokenColor(std::u32string_view word) {
         {U"фиолетов", {128, 0, 128}}, {U"розов", {255, 192, 203}},
         {U"бирюзов", {0, 255, 255}}};
     const auto root = stem(word);
-    for (const auto &item : colors)
-        if (root == item.root ||
-            (word.size() > item.root.size() &&
-             word.substr(0, item.root.size()) == item.root &&
-             (word.substr(item.root.size()) == U"ый" ||
-              word.substr(item.root.size()) == U"ий")))
+    for (const auto &item : colors) {
+        if (root == item.root)
             return item.color;
+        if (word.substr(0, item.root.size()) != item.root)
+            continue;
+        const auto ending = word.substr(item.root.size());
+        if (ending == U"ый" || ending == U"ий" || ending == U"ым" ||
+            ending == U"им")
+            return item.color;
+    }
     return std::nullopt;
 }
 

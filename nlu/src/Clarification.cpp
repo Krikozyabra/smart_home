@@ -155,55 +155,57 @@ std::optional<ActionList> answerWithValue(const RussianText &text,
                                           const HomeContextSnapshot &context) {
     if (request.purpose == Purpose::AddOrUpdateRoom ||
         request.purpose == Purpose::AddDeviceRequest) {
-        const auto &first = text.words[start];
+        const auto &first = text.words.front();
         const bool named = !first.quoted && first.text == U"назови";
-        start += named;
-        if (start == text.words.size())
+        const std::size_t name_start = named ? 1 : 0;
+        if (name_start == text.words.size())
             return std::nullopt;
-        const auto quoted = text.quotedName(start);
-        const auto &heading = text.words[start].text;
+        const auto quoted = text.quotedName(name_start);
+        const auto &heading = text.words[name_start].text;
         if (!named && !quoted &&
             (heading == U"сколько" || heading == U"где" ||
              heading == U"какая" || heading == U"какой" ||
              heading == U"какое" ||
-             std::any_of(text.words.begin() + start, text.words.end(),
+             std::any_of(text.words.begin() + name_start, text.words.end(),
                          [](const auto &word) {
                              return !word.quoted && isRequestVerb(word.text);
                          })))
             return std::nullopt;
         request.name =
-            quoted.value_or(text.original({start, text.words.size()}));
+            quoted.value_or(text.original({name_start, text.words.size()}));
         return completeRequest(std::move(request), context);
     }
-    if (request.purpose != Purpose::Operation)
+    if (request.purpose != Purpose::Operation || start == text.words.size())
         return std::nullopt;
     const auto &word = text.words[start].text;
+    Value argument;
     if (request.ability_id == "brightness") {
         const auto value = spokenNumber(text, start);
         if (!value || (value->end != text.words.size() &&
                        !(value->end + 1 == text.words.size() &&
                          isPercent(text.words.back().text))))
             return std::nullopt;
-        request.arguments = {value->value};
+        argument = value->value;
     } else if (request.ability_id == "color" &&
                start + 1 == text.words.size()) {
         const auto value = spokenColor(word);
         if (!value)
             return std::nullopt;
-        request.arguments = {*value};
+        argument = *value;
     } else if (request.ability_id == "on_off" &&
                start + 1 == text.words.size()) {
         if (word == U"включить" || word == U"включи" || word == U"да")
-            request.arguments = {true};
+            argument = true;
         else if (word == U"выключить" || word == U"выключи" || word == U"нет")
-            request.arguments = {false};
+            argument = false;
         else
             return std::nullopt;
     } else {
         return std::nullopt;
     }
     if (!validPending(request, context))
-        return reject("Значение или выбранная цель больше недоступны.");
+        return reject("Выбранная цель больше недоступна для этой операции.");
+    request.arguments.push_back(std::move(argument));
     return completeRequest(std::move(request), context);
 }
 
@@ -230,6 +232,8 @@ ActionList completeRequest(PendingClarification request,
     case Purpose::AddOrUpdateRoom:
         return roomChange(std::move(request), context);
     case Purpose::AssignDeviceRoom:
+        if (context.rooms.empty())
+            return reject("Нет доступных комнат для назначения устройства.");
         if (!request.device_id) {
             request.kind = Kind::TargetDevice;
             return proposeClarification(std::move(request));
@@ -331,11 +335,11 @@ std::optional<ActionList> resolveAnswer(const RussianText &text,
     const auto &first = text.words.front().text;
     const bool in_room = first == U"в" || first == U"во";
     const std::size_t start = in_room || first == U"на" ? 1 : 0;
+    if (pending.kind == Kind::OperationValue)
+        return answerWithValue(text, start, pending, context);
     if (start == text.words.size())
         return std::nullopt;
     const auto &word = text.words[start].text;
-    if (pending.kind == Kind::OperationValue)
-        return answerWithValue(text, start, pending, context);
 
     auto request = pending;
     const auto index = shortAnswer(text, start) ? ordinal(word) : std::nullopt;

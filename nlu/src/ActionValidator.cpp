@@ -218,7 +218,7 @@ bool validPending(const PendingClarification &pending,
             return false;
         if (pending.kind == Kind::OperationValue &&
             (operation->getType() != OperationType::Write ||
-             pending.brightness_delta))
+             pending.brightness_delta || !pending.arguments.empty()))
             return false;
     } else if (pending.brightness_delta || !pending.operation_id.empty() ||
                !pending.arguments.empty()) {
@@ -231,6 +231,8 @@ bool validPending(const PendingClarification &pending,
     } else if (!validScopedRoom(context, pending.room_id)) {
         return false;
     }
+    if (pending.purpose == Purpose::AssignDeviceRoom && context.rooms.empty())
+        return false;
 
     if (pending.kind == Kind::OperationValue &&
         pending.purpose == Purpose::Operation && !pending.device_id &&

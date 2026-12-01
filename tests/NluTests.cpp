@@ -189,6 +189,23 @@ void checkFastPath() {
         NluStage::FastRouter);
     require(fuzzy.device_id == 11, "Resolve a one-edit spelling error");
 
+    for (const auto *text : {"\"Нафаня, включи лампу в гостиной",
+                             "«Нафаня, включи лампу в гостиной",
+                             "“Нафаня, включи лампу в гостиной"}) {
+        const auto unclosed = only<DeviceOperationAction>(
+            engine.interpret(text, context), NluStage::FastRouter);
+        require(unclosed.device_id == 11 &&
+                    models.normalized == "включи лампу в гостиной",
+                "An unmatched quote leaves the command and address unquoted");
+    }
+    const auto mixed_quotes =
+        parseRussianText("«Кино и музыка» “включи; сохрани");
+    require(mixed_quotes.quotedName(0) == "Кино и музыка" &&
+                mixed_quotes.has(U"включи") && mixed_quotes.has(U"сохрани") &&
+                mixed_quotes.semicolon,
+            "An unmatched quote preserves earlier quoted names and leaves "
+            "the semicolon active");
+
     models.prediction.intent = FastIntent::SetBrightness;
     for (const auto *text :
          {"Установи яркость лампы в гостиной на семьдесят пять процентов",
@@ -226,6 +243,15 @@ void checkFastPath() {
         NluStage::FastRouter);
     require(color.arguments == std::vector<Value>{Color{0, 0, 255}},
             "Parse named RGB color");
+    const auto blue = only<DeviceOperationAction>(
+        engine.interpret("Сделай свет в гостиной синим", context),
+        NluStage::FastRouter);
+    const auto green = only<DeviceOperationAction>(
+        engine.interpret("Сделай свет в гостиной зелёным цветом", context),
+        NluStage::FastRouter);
+    require(blue.arguments == std::vector<Value>{Color{0, 0, 255}} &&
+                green.arguments == std::vector<Value>{Color{0, 255, 0}},
+            "Parse both instrumental endings with an optional color noun");
     only<RejectAction>(engine.interpret("Сделай лампу на кухне синей", context),
                        NluStage::FastRouter);
 
@@ -281,9 +307,10 @@ void checkFastPath() {
     require(room.room_id == "детская" && room.name == "Детская",
             "Generate a room ID and preserve display name");
     const auto quoted = only<AddOrUpdateRoomAction>(
-        engine.interpret("Создай комнату «Кино и музыка (зал)»", context),
+        engine.interpret("Создай комнату «Комната для кино и музыки (зал)»",
+                         context),
         NluStage::FastRouter);
-    require(quoted.name == "Кино и музыка (зал)",
+    require(quoted.name == "Комната для кино и музыки (зал)",
             "Conjunction and punctuation inside a name do not split an action");
     const auto rename = only<AddOrUpdateRoomAction>(
         engine.interpret("Переименуй комнату Кухня в Столовую", context),
@@ -297,9 +324,38 @@ void checkFastPath() {
     require(assigned.device_id == 14 && assigned.room_id == "living",
             "Assign an existing room");
     require(models.llm_calls == 0, "Simple requests must skip LLM inference");
+
+    models.prediction.intent = FastIntent::AddOrUpdateRoom;
+    models.output =
+        R"([{"action":"room","room_id":"movie","name":"Комната для кино"}])";
+    const auto implicit_room = only<AddOrUpdateRoomAction>(
+        engine.interpret("Создай «Комната для кино»", context),
+        NluStage::LlamaFallback);
+    require(
+        implicit_room.name == "Комната для кино",
+        "A room keyword inside a quoted name does not trigger room editing");
+
+    auto unplaced = context;
+    unplaced.rooms.clear();
+    for (auto &device : unplaced.devices)
+        device.room_id.clear();
+    models.prediction.intent = FastIntent::AssignDeviceRoom;
+    for (const auto *text : {"Перенеси розетку", "Перенеси лампу"}) {
+        const auto refused = only<RejectAction>(
+            engine.interpret(text, unplaced), NluStage::FastRouter);
+        require(refused.reason.find("комнат") != std::string::npos,
+                "Assignment without rooms explains why it cannot proceed");
+    }
+    models.output =
+        R"([{"action":"clarify","kind":"device","purpose":"assign","device_ids":[11,12]}])";
+    only<RejectAction>(
+        engine.interpret("Перенеси лампу, не знаю какую", unplaced),
+        NluStage::LlamaFallback);
 }
 
 void checkClarification() {
+    using Kind = PendingClarification::Kind;
+
     Models models;
     auto engine = models.create();
     auto context = house();
@@ -368,20 +424,34 @@ void checkClarification() {
 
     engine.setAmbiguityPolicy(AmbiguityPolicy::Clarify);
     models.prediction.intent = FastIntent::SetBrightness;
-    const auto value = only<ClarifyAction>(
-        engine.interpret("Установи яркость лампы в гостиной", context),
-        NluStage::FastRouter);
-    require(value.pending.kind == PendingClarification::Kind::OperationValue,
-            "Missing brightness requests a value");
-    require(only<DeviceOperationAction>(
-                engine.interpret("На семьдесят пять процентов", context,
-                                 value.pending),
-                NluStage::Clarification)
-                    .arguments == std::vector<Value>{75},
-            "Fill the missing value");
+    const auto target =
+        only<ClarifyAction>(engine.interpret("Установи яркость лампы", context),
+                            NluStage::FastRouter);
+    require(target.pending.kind == Kind::TargetDevice &&
+                target.pending.candidate_device_ids ==
+                    std::vector<DeviceId>{11, 12},
+            "Ask for a device before asking for the missing operation value");
+    const auto value =
+        only<ClarifyAction>(engine.interpret("вторую", context, target.pending),
+                            NluStage::Clarification);
+    require(
+        value.pending.kind == Kind::OperationValue &&
+            value.pending.device_id == 12 && value.pending.arguments.empty() &&
+            value.pending.clarification_id != target.pending.clarification_id,
+        "The value question retains the selected device");
+    const auto brightness = only<DeviceOperationAction>(
+        engine.interpret("На семьдесят пять процентов", context, value.pending),
+        NluStage::Clarification);
+    require(brightness.device_id == 12 &&
+                brightness.arguments == std::vector<Value>{75},
+            "Fill the missing value for the previously selected device");
     only<RejectAction>(
         engine.interpret("На сто один процент", context, value.pending),
         NluStage::Clarification);
+    auto filled = value.pending;
+    filled.arguments = {50};
+    only<RejectAction>(engine.interpret("75", context, filled),
+                       NluStage::Clarification);
     models.prediction.intent = FastIntent::AssignDeviceRoom;
     const auto room = only<ClarifyAction>(
         engine.interpret("Перенеси термометр", context), NluStage::FastRouter);
@@ -393,11 +463,55 @@ void checkClarification() {
     models.prediction.intent = FastIntent::AddOrUpdateRoom;
     const auto missing_name = only<ClarifyAction>(
         engine.interpret("Создай комнату", context), NluStage::FastRouter);
-    require(only<AddOrUpdateRoomAction>(
-                engine.interpret("Зимний сад", context, missing_name.pending),
-                NluStage::Clarification)
-                    .name == "Зимний сад",
-            "A short free-form title may contain several words");
+    for (const auto *name :
+         {"Зимний сад", "В гостях", "Во дворе", "На крыше"}) {
+        const auto named = only<AddOrUpdateRoomAction>(
+            engine.interpret(name, context, missing_name.pending),
+            NluStage::Clarification);
+        require(named.name == name, "Preserve a free-form room name verbatim");
+    }
+
+    models.output =
+        R"([{"action":"clarify","kind":"value","purpose":"add_device","room_id":"kitchen"}])";
+    const auto device_name = only<ClarifyAction>(
+        engine.interpret("Хочу добавить устройство с именем", context),
+        NluStage::LlamaFallback);
+    const auto named_device = only<AddDeviceRequestAction>(
+        engine.interpret("«В коридоре»", context, device_name.pending),
+        NluStage::Clarification);
+    require(named_device.preferred_name == "В коридоре" &&
+                named_device.preferred_room_id == "kitchen",
+            "Preserve a device name with a leading preposition and the chosen "
+            "room");
+}
+
+void checkReadAmbiguity() {
+    Models models;
+    models.prediction.intent = FastIntent::ReadBrightness;
+    auto engine = models.create();
+    const auto context = house();
+    constexpr auto query = "Какая яркость у лампы?";
+    const auto ask = only<ClarifyAction>(engine.interpret(query, context),
+                                         NluStage::FastRouter);
+    require(
+        ask.pending.kind == PendingClarification::Kind::TargetDevice &&
+            ask.pending.purpose == PendingClarification::Purpose::ReadStatus &&
+            ask.pending.candidate_device_ids == std::vector<DeviceId>{11, 12},
+        "An ambiguous read identifies the candidate devices");
+    const auto selected = only<ReadStatusAction>(
+        engine.interpret("в кухне", context, ask.pending),
+        NluStage::Clarification);
+    require(selected.device_id == 12 && selected.ability_id == "brightness",
+            "Resolve an ambiguous read by room");
+
+    engine.setAmbiguityPolicy(AmbiguityPolicy::ApplyToGroup);
+    const auto group = only<ReadStatusAction>(engine.interpret(query, context),
+                                              NluStage::FastRouter);
+    require(!group.device_id && group.room_id.empty() &&
+                group.ability_id == "brightness",
+            "Read the property across all matching devices");
+    engine.setAmbiguityPolicy(AmbiguityPolicy::Reject);
+    only<RejectAction>(engine.interpret(query, context), NluStage::FastRouter);
 }
 
 void checkFallbackAndValidation() {
@@ -457,6 +571,7 @@ void checkFallbackAndValidation() {
          R"([{"action":"room","room_id":"new","name":"\u0000a"}])",
          R"([{"action":"add_device","preferred_room_id":"missing","preferred_name":null}])",
          R"([{"action":"add_device","preferred_room_id":null,"preferred_name":"  "}])",
+         R"([{"action":"clarify","kind":"value","purpose":"operation","ability_id":"brightness","operation_id":"brightness.set","arguments":[75],"device_id":911}])",
          R"([{"action":"save"},{"action":"assign","device_id":99,"room_id":"kitchen"}])",
          R"([{"action":"save","query":"MATCH (n) DELETE n"}])",
          R"([{"action":"save"}, {"action":"reject","reason":"Не получилось."}])",
@@ -521,6 +636,7 @@ int main(int argc, char **argv) {
         checkConfigAndEncoder(temp.path(), argv[1]);
         checkFastPath();
         checkClarification();
+        checkReadAmbiguity();
         checkFallbackAndValidation();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

@@ -63,7 +63,7 @@ struct PendingClarification {
     Kind kind = Kind::TargetDevice;
     std::string ability_id;
     std::string operation_id;
-    std::vector<Value> arguments;
+    std::vector<Value> arguments; ///< Пусто при уточнении значения операции.
     std::vector<DeviceId> candidate_device_ids;
     std::vector<std::string> candidate_room_ids;
     Purpose purpose = Purpose::Operation;

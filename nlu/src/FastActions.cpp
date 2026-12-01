@@ -189,9 +189,9 @@ std::optional<std::string> nameAfter(const RussianText &text, std::size_t begin,
 
 std::optional<ActionList> roomEdit(const RussianText &text,
                                    const HomeContextSnapshot &context) {
-    const auto noun =
-        std::find_if(text.words.begin(), text.words.end(),
-                     [](const auto &word) { return roomNoun(word.text); });
+    const auto noun = std::find_if(
+        text.words.begin(), text.words.end(),
+        [](const auto &word) { return !word.quoted && roomNoun(word.text); });
     if (noun == text.words.end())
         return std::nullopt;
     const auto start = static_cast<std::size_t>(noun - text.words.begin() + 1);
@@ -341,7 +341,7 @@ bool descriptiveWord(std::u32string_view word) {
                   U"батареи",     U"мощность",    U"потребление", U"назначь",
                   U"назначить",   U"перемести",   U"перенеси",    U"привяжи",
                   U"переместить", U"заряда",      U"текущий",     U"текущая",
-                  U"текущее"});
+                  U"текущее",     U"цветом"});
 }
 
 std::optional<ActionList> deviceRequest(FastIntent intent,

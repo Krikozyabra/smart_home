@@ -162,7 +162,7 @@ void validateConfig(const NluConfig &config);
 - `GrammarBuilder` генерирует компактную JSON-GBNF грамматику по `HomeContextSnapshot` (только при изменении `topology_revision`): разрешены только реальные `room_id`, `device_id` и допустимые `operation_id`, а для `AddOrUpdateRoomAction` и `AddDeviceRequestAction::preferred_name` допускаются безопасные непустые UTF-8 строки.
 - KV-кэш хранит префикс `[system prompt + compact topology]` для последней `topology_revision`; при каждом запросе довычисляется суффикс (актуальные значения `properties` при необходимости + фраза пользователя), что исключает полный prefill при частых обновлениях датчиков на Raspberry Pi 4b.
 - При неоднозначности, которую LLM не разрешила сама, применяется текущая `AmbiguityPolicy`.
-- Диагностика `llama.cpp` перенаправляется через `llama_log_set` в `SmartHome::Logging` (предупреждения и ошибки; информационный и отладочный вывод движка подавляются).
+- Перед первой инициализацией бэкенда NLU устанавливает общий для процесса callback через `llama_log_set`. Он передаёт предупреждения и ошибки `llama.cpp` в `SmartHome::Logging` с компонентом `nlu.llama`.
 
 ### 5.3. Детерминированная проверка (`ActionValidator`)
 - Перепроверяет каждое действие обеих ступеней (включая результат разрешения `PendingClarification`) по текущему `HomeContextSnapshot` и `CapabilityCatalog`:
