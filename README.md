@@ -748,6 +748,44 @@ ctest --test-dir build -R '^tts_model_tests$' -V
 При необходимости задайте `SMART_HOME_TTS_TEST_TOKENS` с путём к словарю
 для этой модели. Замеры на целевой плате и оценка звучания проводятся отдельно.
 
+## Понимание русского текста (NLU)
+
+Библиотека `SmartHome::Nlu` принимает фразу и снимок дома. Она возвращает
+типизированный план, вопрос с кандидатами или отказ. Для выполнения плана
+и озвучивания результата вызывающий код использует свои сервисы.
+
+```sh
+cmake -B build -S . -DSMART_HOME_BUILD_NLU=ON \
+  -DSMART_HOME_LLAMA_DIR=/path/to/llama-sdk
+cmake --build build --target nlu_tests -j 4
+ctest --test-dir build -R '^nlu_tests$' --output-on-failure
+```
+
+`SMART_HOME_BUILD_NLU` по умолчанию выключен. Для сборки SDK из закреплённых
+исходников задайте `SMART_HOME_FETCH_LLAMA_CPP=ON` без пути к SDK. Модели
+передаются явно при создании движка.
+
+```cpp
+#include "nlu/CascadeNluEngine.h"
+
+using namespace smart_home::nlu;
+NluConfig config;
+config.fast_model_path = "/path/to/encoder.onnx";
+config.fast_vocab_path = "/path/to/vocab.txt";
+config.fast_intents_path = "nlu/models/intents.tsv";
+config.llm_model_path = "/path/to/instruct.gguf";
+CascadeNluEngine engine(config);
+HomeContextSnapshot home;
+home.rooms.push_back({"living", "Гостиная"});
+home.devices.push_back({11, "Лампа", "living", {"on_off"}, {}});
+const auto result = engine.interpret("Нафаня, включи лампу в гостиной", home);
+```
+
+Публикуйте новую `topology_revision` при изменении имён, комнат, устройств,
+привязок или возможностей и обновляйте `state_revision` при изменении значений.
+При ответе на уточнение передайте `ClarifyAction::pending` в следующий вызов.
+[Форматы моделей, эталонов и запуск измерений](specs/nlu/design.md#7-модели-и-измерения)
+
 ## Проверка голосового тракта OWW → STT → TTS
 
 После сообщения `Waiting for the wake word` скажите «Нафаня». Дождитесь

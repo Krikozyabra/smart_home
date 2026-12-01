@@ -1,6 +1,6 @@
 # Технические решения модуля nlu
 
-Статус: проект архитектуры (код модуля ещё не реализован).
+Статус — архитектура реализованной первой итерации.
 Основание: [spec.md](spec.md), `AGENTS.md`, контракты `devices`, `drivers`, `ontology`, `device_management`, `events`.
 Целевая платформа — Linux, Raspberry Pi 4b 8/120 (SD-card), публичный API C++17.
 
@@ -33,15 +33,18 @@ nlu/
     Stage2LlamaFallback.h/.cpp
     GrammarBuilder.h/.cpp
     ActionValidator.h/.cpp
+    Clarification.h/.cpp
+    FastActions.cpp
     RussianTextNorm.h/.cpp
     Testing.h            # Приватные тестовые швы для NluTests
+  models/intents.tsv     # Стартовые эталонные фразы
 ```
 
 - Пространство имён: `smart_home::nlu`.
 - Статическая библиотека `smart_home_nlu` (`SmartHome::Nlu`), опция CMake `SMART_HOME_BUILD_NLU` (по умолчанию `OFF`).
 - Зависимости:
   - `PUBLIC`: `SmartHome::Common`, `SmartHome::Devices` (типы `DeviceId`, `Value`, `Color`).
-  - `PRIVATE`: `SmartHome::OnnxRuntime`, `llama` (через `cmake/LlamaCpp.cmake`), `SmartHome::Drivers` (доступ к `CapabilityCatalog` при валидации), `SmartHome::Logging`.
+  - `PRIVATE`: `SmartHome::OnnxRuntime`, `SmartHome::LlamaCpp` (через `cmake/LlamaCpp.cmake`), `SmartHome::Drivers` (доступ к `CapabilityCatalog` при валидации), `SmartHome::Logging` и `json-c` для вывода JSON.
 - Сторонние заголовки `onnxruntime_cxx_api.h` и `llama.h` не выходят в `nlu/include/nlu/`.
 
 ---
@@ -112,6 +115,7 @@ void validateConfig(const NluConfig &config);
   - `std::vector<Value> arguments;`
   - `std::vector<DeviceId> candidate_device_ids;`
   - `std::vector<std::string> candidate_room_ids;`
+  - `purpose`, `device_id`, `room_id`, `name`, `brightness_delta` и `group` сохраняют вид запроса и уже заполненные параметры при уточнении.
 - `NluAction` (`std::variant`, состав первой итерации):
   - `DeviceOperationAction { DeviceId device_id; std::string operation_id; std::vector<Value> arguments; }`
   - `GroupOperationAction { std::string room_id; std::string ability_id; std::string operation_id; std::vector<Value> arguments; }` (`room_id.empty()` означает все комнаты с подходящими устройствами)
@@ -166,7 +170,8 @@ void validateConfig(const NluConfig &config);
   - `AddOrUpdateRoomAction`: непустые `room_id` и `name` без `NUL` (новый `room_id` не обязан существовать в снимке);
   - `AssignDeviceRoomAction`: существование обоих концов (`device_id` и `room_id`) в снимке;
   - `AddDeviceRequestAction`: при заданном `preferred_room_id` — существование комнаты; при заданном `preferred_name` — непустая строка без `NUL`.
-- При несоответствии действие переводится в `RejectAction` с объяснением причины на русском языке или отбрасывается с диагностикой.
+- При несоответствии весь план переводится в `RejectAction` с объяснением причины на русском языке.
+- Групповое действие применяется, если кандидаты совпадают со всей выбранной областью для указанной возможности. Для подмножества создаются отдельные действия по кандидатам. Относительное изменение яркости рассчитывается отдельно для каждого устройства по актуальному `brightness.level`. Шаг без указанного значения равен десяти процентным пунктам, результат ограничивается диапазоном свойства.
 
 ---
 
@@ -175,3 +180,49 @@ void validateConfig(const NluConfig &config);
 - `CascadeNluEngine` не потокобезопасен для параллельных вызовов `interpret()` и `setAmbiguityPolicy()`; все обращения сериализуются в рабочем потоке `Capture/AI Worker` модуля `voice`. `SetAmbiguityPolicyAction` применяется через потокобезопасный слот `VoicePipeline` без прямой гонки с `Reactor`.
 - Оценочное потребление RAM (требует подтверждения замерами `NluModelTests` на плате): ~30–120 МиБ для Stage 1 ONNX + ~350–500 МиБ для Stage 2 (`Qwen2.5-0.5B` `Q4_K_M` + KV-кэш).
 - Обработка ошибок: `invalid_argument` для невалидной конфигурации/UTF-8, `runtime_error` для сбоев загрузки/инференса моделей; логирование через `SmartHome::Logging` без сохранения текста пользовательских фраз по умолчанию.
+
+## 7. Модели и измерения
+
+ONNX-энкодер принимает `input_ids`, `attention_mask` и необязательный
+`token_type_ids` как `int64`-тензоры с двумя осями. Для динамической длины
+используется 128 токенов. Выход `sentence_embedding` имеет форму `[1, D]`
+или `[1, T, D]`, как и `last_hidden_state` или `token_embeddings`. При
+наличии только одного подходящего выхода допустимо другое имя. Для
+последовательности `[1, T, D]` берётся среднее по позициям с единицей в
+маске. Все эмбеддинги L2-нормализуются. Сходство намерения равно максимуму
+по его эталонам; отрыв считается до другого намерения.
+
+WordPiece `vocab.txt` содержит один токен на строку в порядке его ID,
+включая `[PAD]`, `[UNK]`, `[CLS]`, `[SEP]` и продолжения с `##`. Текст
+приводится к нижнему регистру с заменой `ё` на `е`. `intents.tsv` содержит
+метку намерения, одну табуляцию и русскую эталонную фразу. Допустимы
+несколько строк на метку, пустые строки и комментарии с `#` в начале.
+Список меток и стартовые фразы даны в [intents.tsv](../../nlu/models/intents.tsv).
+Подберите эталоны и проверьте пороги с выбранным энкодером и реальными фразами.
+
+Резервная модель GGUF должна поддерживать частичное удаление KV-кэша и иметь
+встроенный шаблон чата со стабильным системным префиксом, например ChatML.
+LLM получает топологию в системном префиксе и актуальные свойства и текст
+в суффиксе. При нехватке места суффикс пробуется без значений свойств. Фраза
+пользователя сохраняется полностью. GBNF ограничивает поля JSON и набор
+допустимых идентификаторов. Проверка `CapabilityCatalog` сверяет пары ID,
+цели и типы аргументов после декодирования.
+
+`nlu_tests` использует маленький граф ONNX и приватные точки тестирования
+каскада. Для замеров с обученными моделями передайте четыре локальных файла.
+
+```sh
+cmake -B build -S . -DSMART_HOME_BUILD_NLU=ON \
+  -DSMART_HOME_LLAMA_DIR=/path/to/llama-sdk \
+  -DSMART_HOME_NLU_TEST_ENCODER=/path/to/encoder.onnx \
+  -DSMART_HOME_NLU_TEST_VOCAB=/path/to/vocab.txt \
+  -DSMART_HOME_NLU_TEST_INTENTS="$PWD/nlu/models/intents.tsv" \
+  -DSMART_HOME_NLU_TEST_GGUF=/path/to/instruct.gguf
+cmake --build build --target nlu_model_tests -j 4
+ctest --test-dir build -R '^nlu_model_tests$' -V
+```
+
+Замер выводит число обращений и точных совпадений на каждую ступень,
+задержки p50 и p95, время загрузки и прогрева и пиковый RSS процесса.
+`SMART_HOME_NLU_TEST_MIN_ACCURACY` задаёт минимальную долю совпадений от
+нуля до единицы. По умолчанию тест только измеряет точность.

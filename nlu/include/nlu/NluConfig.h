@@ -1,0 +1,40 @@
+/** @file NluConfig.h
+ *  @brief Настройки локального каскада NLU.
+ */
+#pragma once
+
+#include <string>
+
+namespace smart_home::nlu {
+
+/// @brief Правило выбора при неоднозначности цели или параметров запроса.
+enum class AmbiguityPolicy {
+    Clarify,      ///< Запросить уточнение без выполнения действий.
+    ApplyToGroup, ///< Применить к подходящим устройствам выбранной области.
+    Reject        ///< Отклонить неоднозначный запрос.
+};
+
+/// @brief Настройки моделей, порогов и начальной политики каскада.
+struct NluConfig {
+    std::string fast_model_path;   ///< Файл ONNX-энкодера.
+    std::string fast_vocab_path;   ///< Словарь WordPiece, по токену в строке.
+    std::string fast_intents_path; ///< Эталонные фразы, в формате TSV.
+    std::string llm_model_path;    ///< Файл GGUF декодера с чат-шаблоном.
+    int num_threads = 2;           ///< Потоки CPU, от 1 до 4.
+    float fast_path_threshold = 0.78F; ///< Минимальное сходство, (0, 1].
+    float fast_path_margin = 0.08F;    ///< Минимальный отрыв, [0, 1).
+    int context_tokens = 1024;   ///< Размер контекста, не менее 512 токенов.
+    int max_output_tokens = 128; ///< Лимит генерации с запасом контекста 384.
+    float temperature = 0.0F;    ///< Температура, [0, 2]. Ноль даёт greedy.
+    AmbiguityPolicy ambiguity_policy = AmbiguityPolicy::Clarify;
+};
+
+/**
+ * @brief Проверяет параметры и доступность четырёх файлов до загрузки моделей.
+ * @param config Настройки, действительные до возврата.
+ * @throws std::invalid_argument Некорректное значение или файл пуст,
+ * отсутствует либо недоступен для чтения.
+ */
+void validateConfig(const NluConfig &config);
+
+} // namespace smart_home::nlu

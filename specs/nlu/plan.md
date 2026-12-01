@@ -1,6 +1,6 @@
 # План реализации модуля nlu
 
-Статус: план составлен; реализация ещё не начата.
+Статус — реализация первой итерации завершена. Замеры с обученными моделями на целевой плате выполняются отдельно.
 Основание: [spec.md](spec.md), [design.md](design.md), `AGENTS.md`.
 Целевая платформа — Linux, Raspberry Pi 4b 8/120 (SD-card), CMake 3.20+, публичный API C++17.
 
@@ -25,27 +25,27 @@
 ## 2. Последовательность работ (Work Breakdown Structure)
 
 ### Шаг 1: Инфраструктура сборки и SDK
-- [ ] 1.1. Создать `cmake/LlamaCpp.cmake` (поиск установленного SDK через `SMART_HOME_LLAMA_DIR` либо опциональная сборка `FetchContent` при `SMART_HOME_FETCH_LLAMA_CPP=ON`, без сети по умолчанию; явное отключение GPU-бэкендов `GGML_CUDA=OFF`/`GGML_VULKAN=OFF`/`GGML_METAL=OFF` и флаги для ARM Cortex-A72 на RPi 4b).
-- [ ] 1.2. Создать каталог `nlu/` (`include/nlu/`, `src/`, `CMakeLists.txt`).
-- [ ] 1.3. Настроить таргет `smart_home_nlu` (`SmartHome::Nlu`) под флагом `SMART_HOME_BUILD_NLU` (по умолчанию `OFF`), C++17 и `-Wall -Wextra -Wpedantic`, с `PRIVATE` зависимостями `SmartHome::OnnxRuntime`, `llama`, `SmartHome::Drivers`, `SmartHome::Logging`.
-- [ ] 1.4. Подключить `nlu` в корневой `CMakeLists.txt` и добавить `nlu` и `specs/nlu` в `cmake/Docs.cmake`.
+- [x] 1.1. Добавлен `cmake/LlamaCpp.cmake` с `SMART_HOME_LLAMA_DIR`, опциональным `FetchContent`, отключёнными GPU-бэкендами и настройками для Cortex-A72.
+- [x] 1.2. Создан каталог `nlu/` (`include/nlu/`, `src/`, `CMakeLists.txt`).
+- [x] 1.3. Настроен таргет `smart_home_nlu` (`SmartHome::Nlu`) под флагом `SMART_HOME_BUILD_NLU` с публичным C++17 и приватными SDK.
+- [x] 1.4. Подключены `nlu` в корневой `CMakeLists.txt` и входы документации в `cmake/Docs.cmake`.
 
 ### Шаг 2: Публичные контракты C++17
-- [ ] 2.1. Реализовать `NluConfig.h` и `NluConfig.cpp` (`AmbiguityPolicy`, `NluConfig`, `validateConfig()`).
-- [ ] 2.2. Реализовать `NluTypes.h` (`HomeContextSnapshot` с `topology_revision`/`state_revision`, `PendingClarification`, `NluAction`, `NluResult`).
-- [ ] 2.3. Реализовать `INluEngine.h` и `CascadeNluEngine.h` с полной русской Doxygen-документацией.
+- [x] 2.1. Добавлены `NluConfig`, `AmbiguityPolicy` и `validateConfig()`.
+- [x] 2.2. Добавлены снимок с раздельными ревизиями, уточнения, действия и результаты.
+- [x] 2.3. Добавлены `INluEngine` и `CascadeNluEngine` с русской Doxygen-документацией.
 
 ### Шаг 3: Внутренняя реализация Way 6A
-- [ ] 3.1. Реализовать `RussianTextNorm.h/.cpp` (проверка UTF-8, снятие ведущего обращения «нафаня» и вводных, числительные, цвета, нечёткое сопоставление).
-- [ ] 3.2. Реализовать `Stage1FastRouter.h/.cpp` (WordPiece-токенизация + ONNX Runtime сессия с `allow_spinning=0` + косинусное ранжирование по `fast_intents_path` и извлечение слотов).
-- [ ] 3.3. Реализовать `GrammarBuilder.h/.cpp` (генерация компактной GBNF по `topology_revision`).
-- [ ] 3.4. Реализовать `Stage2LlamaFallback.h/.cpp` (`llama.cpp` PIMPL, KV-кэш префикса по `topology_revision`, grammar-constrained сэмплирование).
-- [ ] 3.5. Реализовать `ActionValidator.h/.cpp` и `CascadeNluEngine.cpp` (разрешение `PendingClarification` до классификации, сборка каскада, `AmbiguityPolicy`, `Testing.h` швы для тестов).
+- [x] 3.1. Реализованы проверка UTF-8, нормализация, числительные, цвета и нечёткое сопоставление.
+- [x] 3.2. Реализованы WordPiece, ONNX-сессия с `allow_spinning=0`, ранжирование намерений и извлечение параметров.
+- [x] 3.3. Реализована GBNF по снимку топологии.
+- [x] 3.4. Реализованы вывод с GBNF и повторное использование KV-префикса по `topology_revision`.
+- [x] 3.5. Реализованы каскад, детерминированная проверка, политики неоднозначности и приватные точки тестирования.
 
 ### Шаг 4: Тестирование и документация
-- [ ] 4.1. Создать `tests/NluTests.cpp` (без реальных весов и сети: валидация, каскад Stage 1 / Stage 2 через `Testing.h`, раздельная инвалидация `topology_revision`/`state_revision`, GBNF, `ActionValidator`, политики неоднозначности, `AddOrUpdateRoom`/`AssignDeviceRoom`/`AddDeviceRequest`, разрешение `PendingClarification`, битый UTF-8).
-- [ ] 4.2. Создать opt-in бенчмарк `tests/NluModelTests.cpp` (замер hit-rate Stage 1 vs Stage 2, точности, задержки и пикового RSS на реальных моделях).
-- [ ] 4.3. Зарегистрировать цели в `tests/CMakeLists.txt`.
+- [x] 4.1. `tests/NluTests.cpp` проверяет каскад, раздельные ревизии, GBNF, валидацию действий, политики и уточнения без обученных весов и сети.
+- [x] 4.2. `tests/NluModelTests.cpp` измеряет долю обращений на каждую ступень, точность, задержку и пиковый RSS.
+- [x] 4.3. Цели зарегистрированы в `tests/CMakeLists.txt`. `nlu_model_tests` регистрируется в CTest при заданных путях к моделям и данным.
 
 ### Вторая итерация (вне текущего объёма)
 - Расширение `NluAction` операциями удаления/переименования устройств и удаления/отвязки комнат после реализации `ST-010`/`ST-011`, `DM-007`/`DM-008`, `DeviceRegistry::remove()` и ослабления `validateGraph()` в `src/main.cpp`.
@@ -55,13 +55,22 @@
 ## 3. План верификации
 
 ```sh
-cmake -B build -S . -DSMART_HOME_BUILD_NLU=ON
+cmake -B build -S . -DSMART_HOME_BUILD_NLU=ON -DSMART_HOME_LLAMA_DIR=/path/to/llama-sdk
 cmake --build build -j 4
 ctest --test-dir build --output-on-failure
 cmake --build build --target docs
-clang-format --dry-run --Werror nlu/include/nlu/*.h nlu/src/*.h nlu/src/*.cpp tests/NluTests.cpp
+clang-format --dry-run --Werror nlu/include/nlu/*.h nlu/src/*.h nlu/src/*.cpp tests/NluTests.cpp tests/NluModelTests.cpp
 git diff --check
 ```
 
-- Дополнительно выполнить проверку `NluTests` с AddressSanitizer и UndefinedBehaviorSanitizer.
-- Замеры реального времени Stage 1/Stage 2 и потребления RAM на Raspberry Pi 4b провести отдельно через `NluModelTests` и явно зафиксировать как аппаратную проверку.
+На Linux x86-64 `cmake --build` и `ctest --output-on-failure` прошли с
+включёнными NLU и TTS и установленным SDK llama.cpp b6500, 38 из 38 тестов.
+`ctest -R '^nlu_tests$'` прошёл с ASan/UBSan и в отдельной сборке через
+`FetchContent` из локальной копии закреплённых исходников. Прямой запуск с
+синтетическими ONNX и GGUF проверил обе ступени через `CascadeNluEngine`
+при обновлении свойств и топологии. `clang-format --dry-run --Werror` и
+`git diff --check` прошли. Цель `docs` собралась с предупреждением о ссылке
+на спецификацию `voice` из документации `runtime`.
+
+Точность, задержка и пиковый RSS с обученными моделями и на Raspberry Pi 4b
+остаются для отдельного запуска `nlu_model_tests`.
