@@ -1,26 +1,42 @@
 # Технические решения runtime
 
-Статус: реализовано в src/main.cpp; результаты проверок — в plan.md.
-Основание: [spec.md](spec.md), [plan.md](plan.md), `AGENTS.md`, staged diff,
-существующие реализации и тесты затронутых компонентов.
+Статус: консольный контур реализован; архитектура модульного оркестратора
+с подключением `SmartHome::Voice` согласована в разделе 12.
+Основание: [spec.md](spec.md), [plan.md](plan.md), `AGENTS.md`, контракты
+`audio`, `oww`, `stt`, `nlu`, `tts`, `voice`, `events`, `persistence`.
 Целевая платформа — Linux, Raspberry Pi 4b 8/120 (SD-card), приложение C++17.
 
 ## 1. Границы и согласованные решения
 
-Runtime собирает приложение в `src/main.cpp`. Отдельная библиотека
-и публичный интерфейс runtime не создаются. Вспомогательные типы и функции
-находятся в анонимном пространстве имён этого файла.
+Runtime строится как модульный оркестратор внутри `src/` с тонкой точкой
+входа `src/main.cpp`. Отдельная публичная библиотека и внешний интерфейс
+`runtime` не создаются: вспомогательные модули живут внутри `src/` и могут
+собираться во внутренний таргет для `smart_home`, `runtime_test_app` и
+модульных тестов оркестрации.
 
 Текущий сценарий объединяет обнаружение, инвентарь, фабрики и реестры,
-управление устройствами через консоль, онтологию, persistence и logging.
-MQTT, audio, OWW, STT, TTS, NLU и `voice` на этом этапе не подключаются.
-При дальнейшем подключении `SmartHome::Voice` и `SmartHome::Nlu` именно `runtime`
-отвечает за исполнение `NluResult::actions` (включая запуск `DiscoveryService::scanOnce()`
-для `AddDeviceRequestAction` и опциональное назначение `preferred_room_id` новым устройствам),
-одну общую резервацию `SaveWorker` на ход, обновление `HomeContextSnapshot` (`topology_revision`/
-`state_revision`) и вербализацию итогового ответа кириллицей без цифр и латиницы перед передачей
-в `VoicePipeline::completeTurn()` (поскольку встроенный словарь `SileroTtsSynthesizer` отбрасывает
-цифры и латиницу, а фактический статус команд и сохранения известен только после `Reactor`).
+управление устройствами через консоль, опциональный голосовой конвейер
+`SmartHome::Voice` (`audio`, `oww`, `stt`, `nlu`, `tts`), онтологию,
+persistence и logging. `MQTT` остаётся вне текущего объёма. При включённой
+голосовой оркестрации `VoicePipeline` выполняет асинхронный цикл:
+ожидание ключевого слова (`oww`) → захват речи по VAD (`audio`) →
+распознавание (`stt`) → семантический разбор (`nlu`) → публикация
+`VoiceTurnCompletedEvent` → синтез (`tts`) → воспроизведение (`audio`),
+включая режим уточнения (`Clarify` без повторного ключевого слова).
+Именно внутренний слой оркестратора в `src/` отвечает за исполнение
+`NluResult::actions` на потоке `Reactor` (включая запуск
+`DiscoveryService::scanOnce()` для `AddDeviceRequestAction` и опциональное
+назначение `preferred_room_id` новым устройствам), одну общую резервацию
+`SaveWorker` на ход, обновление `HomeContextSnapshot` (`topology_revision` /
+`state_revision`) и вербализацию итогового ответа чистой кириллицей без цифр
+и латиницы перед передачей в `VoicePipeline::completeTurn()` (поскольку
+встроенный словарь `SileroTtsSynthesizer` отбрасывает цифры и латиницу, а
+фактический статус команд и сохранения известен только после `Reactor`).
+
+При отсутствии голосовых настроек `runtime` запускается в консольном режиме
+без открытия ALSA и загрузки моделей ИИ. При отказе голосового тракта во
+время работы (`VoiceErrorEvent`) `runtime` логирует ошибку, сообщает о ней в
+`stderr`, останавливает голосовой конвейер и деградирует в консольный режим.
 
 RT-001 означает обслуживание событий при ожидании ввода и фоновой работе.
 Постоянная загрузка ядра на 100% и CPU affinity не нужны.
@@ -70,6 +86,14 @@ Logging использует существующий механизм разр�
 
 | Компонент | Владение и зависимости |
 |---|---|
+| `RuntimeConfig` (`src/RuntimeConfig.*`) | Разбор и валидация CLI, окружения и `--voice-config` до открытия ресурсов |
+| `RuntimeStore` (`src/RuntimeStore.*`) | `StateLock`, RAM-каталог, `SQLiteDeviceStorage`, `DeviceStateStore`, `LadybugOntologyStorage`, `SaveWorker` |
+| `DeviceController` (`src/DeviceController.*`) | `DeviceManager`, `DiscoveryService`, `CommandDispatcher`, `NluAction`, `HomeContextSnapshot`, ревизии |
+| `RussianReplyFormatter` (`src/RussianReplyFormatter.*`) | Чистая кириллица для TTS: вербализация чисел и нормализация латиницы |
+| `VoiceOrchestrator` (`src/VoiceOrchestrator.*`) | Подписка на события `VoicePipeline`, `PendingClarification`, `completeTurn()`, деградация при сбое |
+| `VoiceRuntimeStack` (`src/VoiceRuntimeStack.*`) | Опциональный RAII-владелец `AlsaCapture`, `AlsaPlayback`, `OWW`, `STT`, `NLU`, `TTS`, `VoicePipeline` |
+| `RuntimeApp` (`src/RuntimeApp.*`) | Композиция `Reactor`, `EventBus`, `ConsoleInput`, `SignalHandler`, `CliProcessor` и жизненного цикла |
+| `main.cpp` | Тонкая точка входа: конфигурация, `logging::Session` и запуск `RuntimeApp` |
 | Logging session | Живёт до завершения диагностики приложения |
 | Lockfile состояния | Эксклюзивный flock на запуск, восстановление, сохранение и очистку |
 | RAM-каталог и рабочие базы | RAII-владелец; закрытые каталоги, без disk fallback |
@@ -80,7 +104,7 @@ Logging использует существующий механизм разр�
 | DeviceManager | Ссылается на storage и оба реестра |
 | LadybugOntologyStorage | Владеет RAM-графом и внутренними ресурсами SDK |
 | CommandDispatcher | Ссылается на реестр устройств |
-| CliProcessor | Владеет командами с обработчиками, созданными в `src/main.cpp` |
+| CliProcessor | Владеет командами с обработчиками, созданными в `RuntimeApp` |
 | DiscoveryService | Ссылается на manager, владеет источником обнаружения |
 | Worker сохранения | Владеет потоком и принятыми снимками, не обращается к живым драйверам |
 
@@ -309,19 +333,29 @@ SIGKILL и отключение питания не допускают фина�
 
 ## 10. Интеграция и проверка
 
-`src/CMakeLists.txt` получает необходимые PRIVATE-зависимости приложения,
-включая `SmartHome::DeviceManagement`, `SmartHome::Discovery` и `SmartHome::Persistence`.
-Приложение остаётся на C++17; стандарт SDK ontology на него не переносится.
-Изменяются только необходимые настройки, тесты и вход specs/runtime
-в cmake/Docs.cmake.
+`src/CMakeLists.txt` собирает внутренние модули оркестрации (`RuntimeConfig`,
+`RuntimeStore`, `DeviceController`, `RussianReplyFormatter`, `VoiceOrchestrator`,
+`RuntimeApp` и, при `TARGET SmartHome::Voice`, `VoiceRuntimeStack`) во
+внутренний объектный или статический таргет с `PRIVATE`-зависимостями
+`SmartHome::DeviceManagement`, `SmartHome::Discovery`, `SmartHome::Persistence`,
+`SmartHome::Events`, `SmartHome::Platform`, `SmartHome::Cli`, `SmartHome::Logging`,
+а при `SMART_HOME_BUILD_VOICE=ON` — дополнительно `SmartHome::Voice` и определением
+`SMART_HOME_HAS_VOICE=1`. Приложение остаётся на C++17; стандарт SDK ontology
+и детали сторонних SDK (`ALSA`, `ONNX Runtime`, `sherpa-onnx`, `llama.cpp`) не
+протекают в заголовки runtime.
 
-Основные тесты проверяют наблюдаемое поведение: команды, вывод,
-зафиксированные поколения и повторный запуск. Управляемые задержки
-и ошибки worker доступны через приватные точки модуля persistence.
+`runtime_test_app` в `tests/CMakeLists.txt` переиспользует те же внутренние
+модули с `SMART_HOME_RUNTIME_TESTING=1` и `SmartHome::PersistenceTesting`,
+сохраняя совместимость со всеми четырьмя наборами `RuntimeTests.py`.
+Дополнительно при `TARGET SmartHome::Voice` регистрируется `runtime_voice_tests`
+(`tests/RuntimeVoiceTests.cpp`), проверяющий `VoiceOrchestrator`,
+`DeviceController`, `RussianReplyFormatter`, `RuntimeStore` и `VoicePipeline`
+с детерминированными фейковыми реализациями `IAudioCapture`, `IAudioPlayback`,
+`IOpenWakeWord`, `ISttRecognizer`, `INluEngine` и `ITtsSynthesizer`.
 
 Сценарии, команды сборки и отдельные проверки на Raspberry Pi приведены
 в [plan.md](plan.md). Тесты на рабочей машине не подтверждают задержку,
-расход RAM и скорость fsync на целевой SD-карте.
+расход RAM, качество реальных моделей и скорость fsync на целевой SD-карте.
 
 ## 11. Детали реализации
 
@@ -344,6 +378,111 @@ O_NONBLOCK на время цикла, прежние флаги восстан�
 После успешной публикации worker удаляет остальные поколения. Ошибка
 этой необязательной очистки не отменяет подтверждённую фиксацию.
 
-Основная реализация и процессный тестовый исполняемый файл компилируются
-из одного `main.cpp`. `runtime_test_app` использует библиотеку persistence
-с тестовыми точками. Для обычного `smart_home` точки исключены по умолчанию.
+Основная реализация и процессный тестовый исполняемый файл переиспользуют
+общий набор внутренних модулей `src/` (вместо монолитного `main.cpp`).
+`runtime_test_app` использует библиотеку persistence с тестовыми точками.
+Для обычного `smart_home` точки исключены по умолчанию.
+
+## 12. Оркестрация голосового цикла и уточнений
+
+### 12.1. Модульная структура и потоки данных
+
+```mermaid
+flowchart LR
+    Main["main.cpp"] --> App["RuntimeApp"]
+    App --> Cfg["RuntimeConfig"]
+    App --> Store["RuntimeStore + SaveWorker"]
+    App --> Ctrl["DeviceController"]
+    App --> Voice["VoiceOrchestrator"]
+    Voice --> Fmt["RussianReplyFormatter"]
+    Voice --> Stack["VoiceRuntimeStack (VoicePipeline)"]
+    Stack --> Mods["Audio / OWW / STT / NLU / TTS"]
+```
+
+- `RuntimeConfig` разбирает CLI, переменные окружения и файл `--voice-config`
+  (`key=value` в UTF-8 с комментариями `#`, приоритет `CLI > env > file > defaults`).
+  Активация голосового стека происходит, только если задан `--voice-config` или
+  хотя бы один голосовой параметр (путь к модели/устройству); при сборке с
+  `SMART_HOME_BUILD_VOICE=OFF` наличие голосовых параметров отклоняется с кодом `2`.
+- `VoiceRuntimeStack` (компилируется только при `SMART_HOME_HAS_VOICE=1`)
+  владеет в порядке RAII: `AlsaAudioCapture`, `AlsaAudioPlayback`,
+  `OpenWakeWordDetector`, `SherpaSttRecognizer`, `CascadeNluEngine`,
+  `SileroTtsSynthesizer` и `VoicePipeline`.
+- `VoiceOrchestrator` получает `VoicePipeline&` по интерфейсу, не владея
+  конкретными SDK, что позволяет тестировать полный цикл на `Reactor` с фейками.
+
+### 12.2. Обработка `VoiceTurnCompletedEvent` и матрица `NluAction`
+
+```mermaid
+sequenceDiagram
+    participant VP as VoicePipeline (Workers)
+    participant EB as Reactor + EventBus (Main)
+    participant VO as VoiceOrchestrator
+    participant DC as DeviceController + RuntimeStore
+    participant RF as RussianReplyFormatter
+
+    VP->>EB: VoiceTurnCompletedEvent(turn_id, nlu_result)
+    EB->>VO: onTurnCompleted(event)
+    alt ClarifyAction
+        VO->>VP: setPendingClarification(pending)
+        VO->>RF: formatClarify(question)
+        VO->>VP: completeTurn(turn_id, cyrillic_question, true)
+    else RejectAction
+        VO->>VP: setPendingClarification(nullopt)
+        VO->>RF: formatReject(reason)
+        VO->>VP: completeTurn(turn_id, cyrillic_reason, false)
+    else План действий
+        VO->>DC: executeNluPlan(actions)
+        DC-->>VO: отчёт + обновлённый HomeContextSnapshot
+        VO->>VP: updateHomeContext(snapshot)
+        VO->>VP: setPendingClarification(nullopt)
+        VO->>RF: formatPlan(report)
+        VO->>VP: completeTurn(turn_id, cyrillic_reply, false)
+    end
+```
+
+| Вариант `NluAction` | Исполнение в `DeviceController` / `VoiceOrchestrator` | Влияние на `SaveWorker` и ревизии |
+|---|---|---|
+| `DeviceOperationAction` | `dispatcher.execute({device_id, operation_id, arguments})` | Запись резервирует 1 общий слот; при изменении значений `++state_revision` |
+| `GroupOperationAction` | Выборка устройств области с `ability_id` по возрастанию `DeviceId`, независимое выполнение по целям | То же; частичный успех сохраняет фактическое состояние |
+| `ReadStatusAction` | Чтение через `dispatcher.execute({id, ability + ".get", {}})` для устройства, комнаты или дома | Без слота `SaveWorker` и без смены ревизий |
+| `SystemAction::Scan` | `discovery.scanOnce()` + `assignDefaultRooms()` | При добавлении/изменении `++topology_revision` и снимок |
+| `SystemAction::Save` | Резерв `SaveWorker` + `RuntimeStore::prepare()` | Сохраняет актуальное состояние без смены ревизий |
+| `SetAmbiguityPolicyAction` | `VoicePipeline::setAmbiguityPolicy(policy)` | Без слота `SaveWorker` и без смены ревизий |
+| `AddOrUpdateRoomAction` | `graph.addRoom({room_id, name})` | `++topology_revision` и 1 общий снимок |
+| `AssignDeviceRoomAction` | `graph.assignDeviceToRoom(device_id, room_id)` | `++topology_revision` и 1 общий снимок |
+| `AddDeviceRequestAction` | `discovery.scanOnce()`; новым устройствам назначается `preferred_room_id` (или комната по умолчанию). `preferred_name` в 1-й итерации не переименовывает запись инвентаря (`ST-010`/`DM-007`) | При изменениях `++topology_revision` и 1 общий снимок |
+| `ClarifyAction` | Без мутаций; `setPendingClarification(pending)` до `completeTurn(turn_id, reply, true)` | Без слота `SaveWorker` |
+| `RejectAction` | Без мутаций; `setPendingClarification(nullopt)` и `completeTurn(turn_id, reason, false)` | Без слота `SaveWorker` |
+
+Перед выполнением изменяющего плана резервируется один общий слот `SaveWorker`.
+При переполнении очереди план отклоняется до каких-либо изменений. Консольные
+команды CLI, меняющие устройства или выполняющие `scan`, также уведомляют
+`VoiceOrchestrator` о росте `topology_revision`/`state_revision` для публикации
+актуального `HomeContextSnapshot`.
+
+### 12.3. Форматирование речи (`RussianReplyFormatter`)
+
+`SileroTtsSynthesizer` отбрасывает цифры и латинские символы из встроенного
+словаря. `RussianReplyFormatter` преобразует каждый голосовой ответ (итоги
+команд, значения датчиков, `ClarifyAction::question`, `RejectAction::reason`)
+в чистую кириллицу UTF-8:
+- целые и дробные числа прописью на русском языке (`75` → «семьдесят пять»,
+  `23.5` → «двадцать три и пять», отрицательные со словом «минус»);
+- латинские имена устройств и комнат нормализуются в фонетическую кириллицу
+  (например, `Light1` → «лайт один», `Light2` → «лайт два») без изменения
+  записей в SQLite, графе и консольном выводе;
+- символы вне алфавита TTS (`(`, `)`, `=`, `/`) заменяются на паузы-разделители
+  (запятые/пробелы).
+
+### 12.4. Деградация при ошибке и порядок завершения
+
+- При `VoiceErrorEvent` (`stage`, `message`) `VoiceOrchestrator` логирует
+  ошибку (`Level::Error`), пишет диагностику в `stderr`, безопасно
+  останавливает `VoicePipeline` (очищая `PendingClarification`) и оставляет
+  `RuntimeApp` работать в консольном режиме.
+- При штатном завершении (`exit`, `EOF`, `SIGINT`, `SIGTERM`) `RuntimeApp`
+  сначала вызывает `VoicePipeline::stop()` (прерывает ALSA и присоединяет
+  потоки захвата и воспроизведения, исключая новые `VoiceTurnCompletedEvent`),
+  снимает подписки `EventBus`, затем выполняет финальное сохранение,
+  останавливает `SaveWorker` и закрывает `LadybugOntologyStorage`.

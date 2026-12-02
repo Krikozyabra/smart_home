@@ -1,7 +1,9 @@
 # План реализации runtime
 
-Статус: реализация и автоматические проверки завершены на рабочей машине;
-аппаратные проверки и ThreadSanitizer не выполнены.
+Статус: консольный runtime (`RT-001`…`RT-008`) реализован и проверен на
+рабочей машине; рефакторинг в модульный оркестратор и подключение
+`SmartHome::Voice` (`RT-009`…`RT-012`) запланированы в разделе 10.
+Аппаратные проверки на Raspberry Pi и ThreadSanitizer не выполнены.
 Основание: [spec.md](spec.md), [design.md](design.md), `AGENTS.md`,
 staged diff, существующий main.cpp, контракты и тесты затронутых компонентов.
 
@@ -17,6 +19,10 @@ staged diff, существующий main.cpp, контракты и тесты
 | RT-006: обнаружение и команды | Две лампы и датчик, адресные и групповые команды | Все операции, неверные аргументы, отсутствие целей, частичный успех |
 | RT-007: сохранение после изменений | RAM-снимки, worker, поколения и CURRENT | Каждая изменяющая операция, отказ и повтор, прерывание фиксации |
 | RT-008: восстановление и RAM | Загрузка одного поколения, рабочие базы в RAM | Инвентарь и значения, повреждение снимка, отсутствие disk fallback |
+| RT-009: опциональный голосовой стек | Внутренние модули `src/` (`RuntimeConfig`, `VoiceRuntimeStack`, `VoiceOrchestrator`) | Запуск в консольном режиме без моделей, проверка флагов и форматов при включении |
+| RT-010: исполнение голосового хода и уточнений | `DeviceController` + `VoiceOrchestrator` на потоке `Reactor` | `VoiceTurnCompletedEvent`, 1 слот `SaveWorker`, все `NluAction`, `topology_revision`/`state_revision`, `ClarifyAction` и `VoiceClarifyTimedOutEvent` |
+| RT-011: ответы чистой кириллицей | `RussianReplyFormatter` | Вербализация чисел, нормализация латинских имён без изменения инвентаря и консоли |
+| RT-012: деградация и порядок остановки | `VoiceOrchestrator::onError()` + `RuntimeApp` shutdown | Переход в консольный режим при `VoiceErrorEvent`, остановка `VoicePipeline` до `SaveWorker` |
 | Штатное завершение | exit, EOF, SIGINT/SIGTERM, финальная фиксация и join | Повторный запуск после каждого варианта, ошибка финального сохранения |
 | Ограничение ресурсов | Ограниченная очередь и эксклюзивный flock | Отклонение изменения до выполнения при заполнении, второй процесс |
 
@@ -249,3 +255,57 @@ cmake -S . -B /tmp/smart-home-runtime/tsan -DCMAKE_BUILD_TYPE=Debug \
 SIGKILL проверяет границы публикации процесса, но не заменяет проверку
 сбоев питания накопителя. Микрофон, обученные модели и иные аппаратные
 проверки вне границ runtime не выполнялись.
+
+## 10. План рефакторинга в оркестратор с внутренними модулями (RT-009…RT-012)
+
+### Последовательность работ
+
+- [ ] 1. Вынести разбор и валидацию конфигурации из `src/main.cpp` в
+  `src/RuntimeConfig.h/.cpp` с поддержкой CLI, `SMART_HOME_*` и файла
+  `--voice-config` (`key=value`, приоритет `CLI > env > file > defaults`).
+  Отказывать с кодом 2 при передаче голосовых параметров в сборке без
+  `SMART_HOME_BUILD_VOICE=ON`.
+- [ ] 2. Вынести владение `StateLock`, RAM-каталогом, `SQLiteDeviceStorage`,
+  `DeviceStateStore`, `LadybugOntologyStorage`, `SaveWorker` и публикацию
+  снимков в `src/RuntimeStore.h/.cpp` (с сохранением `SMART_HOME_RUNTIME_TESTING`).
+- [ ] 3. Вынести выполнение команд, `DiscoveryService`, `NluAction`,
+  отслеживание `topology_revision`/`state_revision` и сборку
+  `HomeContextSnapshot` в `src/DeviceController.h/.cpp`.
+- [ ] 4. Реализовать `src/RussianReplyFormatter.h/.cpp` для преобразования
+  итогов команд, значений датчиков, `ClarifyAction::question` и
+  `RejectAction::reason` в чистую кириллицу UTF-8 (числа прописью,
+  нормализация латинских имён без изменения SQLite/графа/консоли).
+- [ ] 5. Реализовать `src/VoiceOrchestrator.h/.cpp` (`EventBus` ↔ `VoicePipeline`:
+  `VoiceTurnCompletedEvent`, `PendingClarification`, `VoiceClarifyTimedOutEvent`,
+  деградация в консольный режим при `VoiceErrorEvent`, синхронизация снимка при
+  консольных изменениях) и `src/VoiceRuntimeStack.h/.cpp` (под `SMART_HOME_HAS_VOICE`).
+- [ ] 6. Вынести композицию цикла `Reactor` и упорядоченное завершение
+  (`VoicePipeline::stop()` до `SaveWorker::stop()` и `graph.close()`) в
+  `src/RuntimeApp.h/.cpp`, оставив `src/main.cpp` тонкой точкой входа.
+- [ ] 7. Обновить `src/CMakeLists.txt` и `tests/CMakeLists.txt` (общий
+  внутренний таргет runtime для `smart_home`, `runtime_test_app` и тестов,
+  условная линковка `SmartHome::Voice`).
+- [ ] 8. Добавить `tests/RuntimeVoiceTests.cpp`: полный голосовой цикл с
+  фейками аудио и моделей, однократное сохранение на изменяющий ход,
+  многошаговый сценарий `Clarify` + `VoiceClarifyTimedOutEvent`, деградация
+  при `VoiceErrorEvent`, чистая кириллица ответа и отказ при переполнении очереди.
+
+### Команды верификации будущей реализации
+
+```sh
+# 1. Консольный контур (сборка по умолчанию)
+cmake -B build-default -S . -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-default -j 4
+ctest --test-dir build-default -R '^runtime_' --output-on-failure
+
+# 2. Полная сборка с голосовым оркестратором
+cmake -B build-voice -S . -DCMAKE_BUILD_TYPE=Debug \
+  -DSMART_HOME_BUILD_STT=ON -DSMART_HOME_BUILD_TTS=ON \
+  -DSMART_HOME_BUILD_NLU=ON -DSMART_HOME_BUILD_VOICE=ON \
+  -DSMART_HOME_LLAMA_DIR=/path/to/llama-sdk
+cmake --build build-voice -j 4
+ctest --test-dir build-voice --output-on-failure
+clang-format --dry-run --Werror src/*.h src/*.cpp tests/RuntimeVoiceTests.cpp
+git diff --check
+cmake --build build-voice --target docs
+```
