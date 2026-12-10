@@ -17,6 +17,8 @@ set(DOXYGEN_HTML_COLORSTYLE LIGHT)
 set(DOXYGEN_GENERATE_TREEVIEW YES)
 set(DOXYGEN_SEARCHENGINE YES)
 set(DOXYGEN_FILE_PATTERNS "*.h" "*.hpp" "*.hxx" "*.cpp" "*.md")
+# Документация охватывает и опциональный голосовой контур runtime.
+list(APPEND DOXYGEN_PREDEFINED SMART_HOME_HAS_VOICE=1)
 
 set(DOC_INPUTS)
 foreach(MODULE common devices descriptors drivers registry command execution

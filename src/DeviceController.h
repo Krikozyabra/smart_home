@@ -1,0 +1,114 @@
+/** @file DeviceController.h
+ * @brief Обнаружение устройств и выполнение консольных и голосовых команд.
+ */
+#pragma once
+
+#include "RuntimeStore.h"
+#include "cli/DeviceOperation.h"
+#include "discovery/DiscoveryService.h"
+#include "events/EventBus.h"
+#include "execution/CommandDispatcher.h"
+
+#ifdef SMART_HOME_HAS_VOICE
+#include "nlu/NluTypes.h"
+#endif
+
+#include <functional>
+#include <unordered_map>
+
+namespace smart_home::runtime {
+
+/// Уведомление после завершения всей логической операции в потоке реактора.
+struct HomeChangedEvent {};
+
+/// Управляет драйверами и выполняет команды последовательно на потоке реактора.
+/// Все методы заимствуют приёмник вывода только на время вызова.
+class DeviceController {
+  public:
+    /** @param store Хранилище, которое должно пережить контроллер.
+     * @param bus Шина реактора, которая должна пережить контроллер.
+     * @throws std::exception При ошибке восстановления драйверов или графа.
+     */
+    DeviceController(RuntimeStore &store, events::EventBus &bus);
+    /// Выводит устройства инвентаря и назначенные им комнаты.
+    void list(cli::ICliOutputSink &output);
+    /// @throws std::invalid_argument Если указанный DeviceId отсутствует в
+    /// графе.
+    void show(DeviceId id, cli::ICliOutputSink &output);
+    /// Обнаруживает устройства и запрашивает сохранение изменений графа.
+    void scan(cli::ICliOutputSink &output);
+    /// @throws std::runtime_error Если очередь снимков заполнена.
+    void save(cli::ICliOutputSink &output);
+    /// Выполняет проверенную операцию для одного устройства и выводит
+    /// результат.
+    void device(DeviceId id, const cli::DeviceOperation &operation,
+                cli::ICliOutputSink &output);
+    /** @brief Выполняет операцию по возрастанию DeviceId с отдельным ответом
+     * для каждой цели.
+     * @throws std::invalid_argument Если в комнате нет устройств указанной
+     * категории.
+     */
+    void group(std::string_view room, std::string_view category,
+               const cli::DeviceOperation &operation,
+               cli::ICliOutputSink &output);
+    /// @return Удалось ли передать снимок в зарезервированный слот хранилища.
+    bool prepareSave(persistence::Reservation &slot,
+                     cli::ICliOutputSink &output);
+#ifdef SMART_HOME_HAS_VOICE
+    /** @return Снимок с собственными копиями имён, связей, значений и ревизий.
+     * @throws std::runtime_error Если устройству графа не соответствует
+     * драйвер.
+     */
+    nlu::HomeContextSnapshot homeContext();
+    /** @brief Исполняет один голосовой ход с общим резервом для сохранения.
+     * @param actions Действия в порядке NLU. Уточнения и отказы обрабатывает
+     * VoiceOrchestrator.
+     * @param set_policy Обработчик смены политики уточнений, вызывается
+     * синхронно.
+     * @param output Приёмник диагностики и состояния снимка.
+     * @return Текст по результатам исполнения и постановки снимка в очередь.
+     * @throws std::invalid_argument При неизвестной операции или действии
+     * уточнения либо отказа.
+     */
+    std::string
+    executePlan(const std::vector<nlu::NluAction> &actions,
+                const std::function<void(nlu::AmbiguityPolicy)> &set_policy,
+                cli::ICliOutputSink &output);
+#endif
+
+  private:
+    struct Effects {
+        bool write = false;
+        bool topology = false;
+        bool save = false;
+    };
+    struct Batch {
+        std::map<DeviceId, std::unordered_map<std::string, Value>>
+            original_properties;
+    };
+    enum class SaveStatus { None, Queued, Failed, Busy };
+    SaveStatus runBatch(Effects effects, cli::ICliOutputSink &output,
+                        const std::function<void(Batch &)> &execute);
+    DiscoveryReport discover(const std::optional<std::string> &preferred_room);
+    bool assignRooms(const std::optional<std::string> &preferred_room,
+                     const std::vector<DeviceRecord> &previous);
+    std::string_view category(DeviceId id) const;
+    std::optional<Value> dispatch(Batch &batch, DeviceId id,
+                                  const cli::DeviceOperation &operation);
+    void executeDevices(const std::vector<DeviceId> &targets,
+                        const cli::DeviceOperation &operation,
+                        cli::ICliOutputSink &output);
+
+    RuntimeStore &store_;
+    events::EventBus &bus_;
+    DriverFactoryRegistry factories_;
+    DeviceRegistry registry_;
+    DeviceManager manager_;
+    DiscoveryService discovery_;
+    CommandDispatcher dispatcher_;
+    bool initial_save_pending_ = false;
+    std::uint64_t topology_revision_ = 0;
+    std::uint64_t state_revision_ = 0;
+};
+
+} // namespace smart_home::runtime

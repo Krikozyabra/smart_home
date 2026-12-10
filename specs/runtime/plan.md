@@ -1,8 +1,7 @@
 # План реализации runtime
 
-Статус: консольный runtime (`RT-001`…`RT-008`) реализован и проверен на
-рабочей машине; рефакторинг в модульный оркестратор и подключение
-`SmartHome::Voice` (`RT-009`…`RT-012`) запланированы в разделе 10.
+Консольный runtime и голосовой оркестратор (`RT-001`…`RT-012`) реализованы
+и проверены на рабочей машине. Результаты рефакторинга приведены в разделе 10.
 Аппаратные проверки на Raspberry Pi и ThreadSanitizer не выполнены.
 Основание: [spec.md](spec.md), [design.md](design.md), `AGENTS.md`,
 staged diff, существующий main.cpp, контракты и тесты затронутых компонентов.
@@ -12,7 +11,7 @@ staged diff, существующий main.cpp, контракты и тесты
 | Требование | Реализация | Проверка |
 |---|---|---|
 | RT-001: обслуживание событий при вводе и фоновой работе | Неблокирующий ввод, poll, события worker | Неполная строка, управляемо задержанный worker, обработка других событий и сигналов |
-| RT-002: логика в main.cpp | Композиция и локальные средства приложения | Область diff, отсутствие новой библиотеки runtime |
+| RT-002: модули оркестрации в src | Точка входа в main.cpp, композиция и цикл в RuntimeApp | Сборки консольного и голосового приложений |
 | RT-003: подготовка и восстановление графа | Базовые комнаты и возможности до цикла, связи при обнаружении | Первый запуск, повторный scan, восстановление связей |
 | RT-004: реестры до цикла | DriverFactoryRegistry с создателем протокола и DeviceRegistry | Создание по протоколу, прежние ID после перезапуска |
 | RT-005: службы до цикла | Явные зависимости manager, dispatcher и discovery | Запуск, ошибки открытия ресурсов, освобождение |
@@ -256,41 +255,41 @@ SIGKILL проверяет границы публикации процесса,
 сбоев питания накопителя. Микрофон, обученные модели и иные аппаратные
 проверки вне границ runtime не выполнялись.
 
-## 10. План рефакторинга в оркестратор с внутренними модулями (RT-009…RT-012)
+## 10. Рефакторинг в оркестратор с внутренними модулями (RT-009…RT-012)
 
 ### Последовательность работ
 
-- [ ] 1. Вынести разбор и валидацию конфигурации из `src/main.cpp` в
+- [x] 1. Вынести разбор и валидацию конфигурации из `src/main.cpp` в
   `src/RuntimeConfig.h/.cpp` с поддержкой CLI, `SMART_HOME_*` и файла
   `--voice-config` (`key=value`, приоритет `CLI > env > file > defaults`).
   Отказывать с кодом 2 при передаче голосовых параметров в сборке без
   `SMART_HOME_BUILD_VOICE=ON`.
-- [ ] 2. Вынести владение `StateLock`, RAM-каталогом, `SQLiteDeviceStorage`,
+- [x] 2. Вынести владение `StateLock`, RAM-каталогом, `SQLiteDeviceStorage`,
   `DeviceStateStore`, `LadybugOntologyStorage`, `SaveWorker` и публикацию
   снимков в `src/RuntimeStore.h/.cpp` (с сохранением `SMART_HOME_RUNTIME_TESTING`).
-- [ ] 3. Вынести выполнение команд, `DiscoveryService`, `NluAction`,
+- [x] 3. Вынести выполнение команд, `DiscoveryService`, `NluAction`,
   отслеживание `topology_revision`/`state_revision` и сборку
   `HomeContextSnapshot` в `src/DeviceController.h/.cpp`.
-- [ ] 4. Реализовать `src/RussianReplyFormatter.h/.cpp` для преобразования
+- [x] 4. Реализовать `src/RussianReplyFormatter.h/.cpp` для преобразования
   итогов команд, значений датчиков, `ClarifyAction::question` и
   `RejectAction::reason` в чистую кириллицу UTF-8 (числа прописью,
   нормализация латинских имён без изменения SQLite/графа/консоли).
-- [ ] 5. Реализовать `src/VoiceOrchestrator.h/.cpp` (`EventBus` ↔ `VoicePipeline`:
+- [x] 5. Реализовать `src/VoiceOrchestrator.h/.cpp` (`EventBus` ↔ `VoicePipeline`:
   `VoiceTurnCompletedEvent`, `PendingClarification`, `VoiceClarifyTimedOutEvent`,
   деградация в консольный режим при `VoiceErrorEvent`, синхронизация снимка при
   консольных изменениях) и `src/VoiceRuntimeStack.h/.cpp` (под `SMART_HOME_HAS_VOICE`).
-- [ ] 6. Вынести композицию цикла `Reactor` и упорядоченное завершение
+- [x] 6. Вынести композицию цикла `Reactor` и упорядоченное завершение
   (`VoicePipeline::stop()` до `SaveWorker::stop()` и `graph.close()`) в
   `src/RuntimeApp.h/.cpp`, оставив `src/main.cpp` тонкой точкой входа.
-- [ ] 7. Обновить `src/CMakeLists.txt` и `tests/CMakeLists.txt` (общий
+- [x] 7. Обновить `src/CMakeLists.txt` и `tests/CMakeLists.txt` (общий
   внутренний таргет runtime для `smart_home`, `runtime_test_app` и тестов,
   условная линковка `SmartHome::Voice`).
-- [ ] 8. Добавить `tests/RuntimeVoiceTests.cpp`: полный голосовой цикл с
+- [x] 8. Добавить `tests/RuntimeVoiceTests.cpp`: полный голосовой цикл с
   фейками аудио и моделей, однократное сохранение на изменяющий ход,
   многошаговый сценарий `Clarify` + `VoiceClarifyTimedOutEvent`, деградация
   при `VoiceErrorEvent`, чистая кириллица ответа и отказ при переполнении очереди.
 
-### Команды верификации будущей реализации
+### Команды проверки
 
 ```sh
 # 1. Консольный контур (сборка по умолчанию)
@@ -309,3 +308,52 @@ clang-format --dry-run --Werror src/*.h src/*.cpp tests/RuntimeVoiceTests.cpp
 git diff --check
 cmake --build build-voice --target docs
 ```
+
+### Результаты проверки на рабочей машине (2026-12-02)
+
+`runtime_voice_tests` подаёт PCM-кадры в настоящий `VoicePipeline`. Действия
+исполняются через реактор, штатные драйверы и обе рабочие базы. Проверяются
+один снимок для смешанного хода, частичный успех, чтение и уточнение при занятом
+слоте, ответ без ключевого слова, тайм-аут, ошибка голосового тракта и
+восстановление комнат и значений после повторного открытия. `runtime_config_tests`
+проверяет приоритет CLI, окружения и файла, а также отказ при ошибках конфигурации.
+
+| Команда | Результат |
+|---|---|
+| `cmake -B /tmp/smart-home-runtime-default -S . -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSMART_HOME_LADYBUG_SDK_DIR=libs` и `cmake --build /tmp/smart-home-runtime-default -j 4` | Собрана конфигурация по умолчанию с LadybugDB 0.22.3 |
+| `ctest --test-dir /tmp/smart-home-runtime-default --output-on-failure -j 4` | Прошли 38 из 38 наборов |
+| `cmake -B build/voice-pipeline -S . -DFETCHCONTENT_FULLY_DISCONNECTED=ON` и `cmake --build build/voice-pipeline -j 4` | Собрана конфигурация с STT, NLU, TTS и Voice, использованы локальные SDK |
+| `ctest --test-dir build/voice-pipeline --output-on-failure -j 4` | Прошли 44 из 44 наборов |
+| `smart_home --voice-config=<файл>` с синтетическими моделями и ALSA PCM `null` | Рабочий исполняемый файл запустил стек, прочитал температуру, обработал `exit` и опубликовал финальное поколение |
+| `clang-format --dry-run --Werror` для изменённых C++ файлов и `git diff --check` | Прошли |
+| `cmake --build build/voice-pipeline --target docs` | Сгенерирована HTML-документация, включая голосовой runtime |
+
+При конфигурации с `-DCMAKE_CXX_FLAGS=-fsanitize=thread` и
+`-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread` проверка LadybugDB 0.22.3
+завершилась ошибкой `Mmap for size 8796093022208 failed`. Запуск runtime
+под ThreadSanitizer остаётся непроверенным. Проверки с физическим микрофоном
+и динамиком, измерения на Raspberry Pi и целевой SD-карте остаются открытыми.
+
+### Проверка исправлений по ревью (2026-12-04)
+
+Обе сборки запускают процессный тест с пустыми голосовыми переменными и с
+явным пустым путём `--voice-config=`. Тесты восстановления подставляют
+неконечную температуру в поколение с пересчитанной контрольной суммой.
+Голосовой тест воспроизводит сбой построения контекста внутри изменяющего
+хода и проверяет остановку голоса, чтение применённого изменения из консоли
+и последующее сохранение. Проверены также имя назначенной комнаты, полный
+цвет RGB и ответы при отсутствии результата диспетчера.
+
+| Команда | Результат |
+|---|---|
+| `cmake -B /tmp/smart-home-runtime-default -S . -DCMAKE_BUILD_TYPE=Debug -DSMART_HOME_LADYBUG_SDK_DIR=libs` и `cmake --build /tmp/smart-home-runtime-default -j 4` | Консольная сборка прошла |
+| `ctest --test-dir /tmp/smart-home-runtime-default --output-on-failure -j 4` | 38 из 38 наборов прошли |
+| `cmake -B build/voice-pipeline -S . -DFETCHCONTENT_FULLY_DISCONNECTED=ON` и `cmake --build build/voice-pipeline -j 4` | Голосовая сборка прошла с локальными SDK |
+| `ctest --test-dir build/voice-pipeline --output-on-failure -j 4` | 44 из 44 наборов прошли |
+| `ctest --test-dir build/voice-pipeline -R '^runtime_voice_tests$' --repeat until-fail:5 --output-on-failure` | Все пять запусков прошли |
+| `clang-format --dry-run --Werror src/*.h src/*.cpp tests/Runtime{Config,Voice}Tests.cpp tests/VoiceTests.cpp tests/VoiceTestSupport.h` и `git diff --check` | Обе проверки прошли |
+| `cmake --build /tmp/smart-home-runtime-default --target docs` | Doxygen 1.18.0 собрал HTML без предупреждений |
+
+Проверки выполнены на x86-64. Совместимость версии стандартной библиотеки
+с плавающей точкой в `from_chars` и `to_chars` на целевой Raspberry Pi
+остаётся непроверенной.

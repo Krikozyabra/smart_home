@@ -361,14 +361,22 @@ if(TARGET smart_home_voice_demo)
 endif()
 
 # The test executable uses the instrumented persistence library.
-add_executable(runtime_test_app ${PROJECT_SOURCE_DIR}/src/main.cpp)
-get_target_property(runtime_libraries smart_home LINK_LIBRARIES)
-list(REMOVE_ITEM runtime_libraries SmartHome::Persistence)
-target_link_libraries(runtime_test_app PRIVATE ${runtime_libraries} SmartHome::PersistenceTesting)
-target_include_directories(runtime_test_app PRIVATE ${PROJECT_SOURCE_DIR}/persistence/src)
-target_compile_definitions(runtime_test_app PRIVATE SMART_HOME_RUNTIME_TESTING=1)
-set_target_properties(runtime_test_app PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_compile_options(runtime_test_app PRIVATE -Wall -Wextra -Wpedantic)
+add_runtime_app(runtime_test_app smart_home_runtime_testing SmartHome::PersistenceTesting ON)
+add_executable(runtime_config_tests RuntimeConfigTests.cpp)
+target_link_libraries(runtime_config_tests PRIVATE smart_home_runtime_testing
+    SmartHome::PersistenceTesting SmartHome::Platform $<TARGET_NAME_IF_EXISTS:SmartHome::Voice>)
+set_target_properties(runtime_config_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+add_test(NAME runtime_config_tests COMMAND runtime_config_tests)
+if(TARGET SmartHome::Voice)
+    add_executable(runtime_voice_tests RuntimeVoiceTests.cpp)
+    target_link_libraries(runtime_voice_tests PRIVATE smart_home_runtime_testing
+        SmartHome::Voice SmartHome::PersistenceTesting SmartHome::Cli
+        SmartHome::Platform SmartHome::Discovery SmartHome::Execution Threads::Threads)
+    target_compile_options(runtime_voice_tests PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(runtime_voice_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    add_test(NAME runtime_voice_tests COMMAND runtime_voice_tests)
+    set_tests_properties(runtime_voice_tests PROPERTIES TIMEOUT 30)
+endif()
 foreach(suite console persistence events failures)
     add_test(NAME runtime_${suite}_tests
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/RuntimeTests.py

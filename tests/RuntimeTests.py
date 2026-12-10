@@ -24,7 +24,9 @@ sys.argv[1:] = []
 
 def environment():
     return {k: v for k, v in os.environ.items()
-            if not k.startswith(('SMART_HOME_ONTOLOGY_', 'SMART_HOME_RUNTIME_', 'SMART_HOME_LOG_'))}
+            if not k.startswith(('SMART_HOME_ONTOLOGY_', 'SMART_HOME_RUNTIME_', 'SMART_HOME_LOG_',
+                                 'SMART_HOME_VOICE_', 'SMART_HOME_OWW_', 'SMART_HOME_STT_',
+                                 'SMART_HOME_NLU_', 'SMART_HOME_TTS_'))}
 
 
 class Control:
@@ -190,10 +192,11 @@ class RuntimeCase(unittest.TestCase):
             meta[1] = str(revision)
         (path / 'metadata').write_text('\n'.join(meta) + '\n')
 
-    def cli(self, *arguments):
+    def cli(self, *arguments, env=None):
         return subprocess.run([EXE, '--runtime-state-dir', str(self.state),
                                '--runtime-ram-dir', str(self.ram), '--log-level=off', '--log-file=',
-                               *arguments], input='', capture_output=True, text=True, env=environment(), timeout=20)
+                               *arguments], input='', capture_output=True, text=True,
+                              env=environment() if env is None else env, timeout=20)
 
 
 class Console(RuntimeCase):
@@ -329,7 +332,8 @@ class Persistence(RuntimeCase):
         app.finish()
         baseline = Path(self.disk.name) / 'baseline'
         shutil.copytree(self.state, baseline)
-        for corruption in ('current', 'missing', 'version', 'graph', 'revision', 'values', 'driver'):
+        for corruption in ('current', 'missing', 'version', 'graph', 'revision', 'values',
+                           'temperature_nan', 'temperature_inf', 'driver'):
             with self.subTest(corruption=corruption):
                 shutil.rmtree(self.state)
                 shutil.copytree(baseline, self.state)
@@ -348,6 +352,8 @@ class Persistence(RuntimeCase):
                         'revision': 'update runtime_meta set revision=999',
                         'values': "update device_properties set raw_value='200' "
                                   "where device_id=1 and property_key='brightness'",
+                        'temperature_nan': "update device_properties set raw_value='nan' where property_key='temperature'",
+                        'temperature_inf': "update device_properties set raw_value='inf' where property_key='temperature'",
                         'driver': "update devices set driver_id='unsupported' where local_id=1",
                     }[corruption])
                 pointer = (self.state / 'CURRENT').read_bytes()
@@ -545,10 +551,18 @@ class Failures(RuntimeCase):
         self.assertTrue(any(self.ram.iterdir()))
 
     def test_configuration_and_no_disk_fallback(self):
+        env = environment()
+        env.update(SMART_HOME_VOICE_CONFIG='', SMART_HOME_OWW_MODEL='')
+        result = self.cli(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Runtime ready', result.stdout)
         for arguments in (('--runtime-state-dir=',), ('--runtime-snapshot-capacity=0',),
                           ('--runtime-snapshot-capacity=-1',), ('--runtime-snapshot-capacity=2x',),
                           ('--runtime-unknown=1',), ('--ontology-sync-seconds=1',),
-                          ('--ontology-path=/tmp/independent.lbdb',), ('--log-level=invalid',)):
+                          ('--ontology-path=/tmp/independent.lbdb',), ('--log-level=invalid',),
+                          ('--voice-config=',), ('--voice-config=/missing/runtime-voice.conf',),
+                          ('--oww-model=missing',),
+                          ('--capture-device', 'default')):
             with self.subTest(arguments=arguments):
                 result = self.cli(*arguments)
                 self.assertEqual(result.returncode, 2)

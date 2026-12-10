@@ -1,36 +1,43 @@
-add_executable(smart_home)
+# Internal implementation shared by the production executable and the fault-injection build.
+function(add_runtime_app app implementation persistence testing)
+    set(src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
+    add_library(${implementation} STATIC
+        ${src}/RuntimeConfig.cpp ${src}/RuntimeStore.cpp
+        ${src}/DeviceController.cpp ${src}/RuntimeApp.cpp)
+    target_include_directories(${implementation} PUBLIC "${src}")
+    set(config_dependencies ${persistence})
+    if(TARGET SmartHome::Voice)
+        target_sources(${implementation} PRIVATE
+            ${src}/DeviceControllerVoice.cpp ${src}/RussianReplyFormatter.cpp
+            ${src}/VoiceOrchestrator.cpp ${src}/VoiceRuntimeStack.cpp)
+        # RuntimeConfig and the internal orchestration tests use the module's configuration types.
+        list(APPEND config_dependencies SmartHome::Voice)
+        target_compile_definitions(${implementation} PUBLIC SMART_HOME_HAS_VOICE=1)
+    endif()
+    target_link_libraries(${implementation} PRIVATE ${config_dependencies}
+        SmartHome::DeviceManagement SmartHome::Discovery SmartHome::Execution
+        SmartHome::Cli SmartHome::Platform SmartHome::Events SmartHome::Logging)
+    if(testing)
+        target_include_directories(${implementation} PRIVATE ${PROJECT_SOURCE_DIR}/persistence/src)
+        target_compile_definitions(${implementation} PRIVATE SMART_HOME_RUNTIME_TESTING=1)
+    endif()
+    add_executable(${app} ${src}/main.cpp)
+    target_link_libraries(${app} PRIVATE ${implementation} ${config_dependencies} SmartHome::Logging)
+    foreach(target ${implementation} ${app})
+        set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endforeach()
+endfunction()
 
-target_sources(smart_home PRIVATE main.cpp)
-
-target_link_libraries(smart_home PRIVATE
-    SmartHome::Devices
-    SmartHome::Descriptors
-    SmartHome::Drivers
-    SmartHome::Registry
-    SmartHome::Command
-    SmartHome::Execution
-    SmartHome::Storage
-    SmartHome::DeviceManagement
-    SmartHome::Discovery
-    SmartHome::Ontology
-    SmartHome::Persistence
-    SmartHome::Events
-    SmartHome::Platform
-    SmartHome::Cli
-)
-
-target_link_libraries(smart_home PRIVATE SmartHome::Logging)
-set_target_properties(smart_home PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_compile_options(smart_home PRIVATE -Wall -Wextra -Wpedantic)
-if(SMART_HOME_RUNTIME_TESTING)
-    target_include_directories(smart_home PRIVATE ${PROJECT_SOURCE_DIR}/persistence/src)
-    target_compile_definitions(smart_home PRIVATE SMART_HOME_RUNTIME_TESTING=1)
-endif()
+add_runtime_app(smart_home smart_home_runtime SmartHome::Persistence ${SMART_HOME_RUNTIME_TESTING})
 
 option(SMART_HOME_BUILD_MQTT_DEMO "Build the standalone MQTT read/write demo" ON)
 if(SMART_HOME_BUILD_MQTT_DEMO)
     add_executable(smart_home_mqtt_demo mqtt_demo.cpp)
     target_link_libraries(smart_home_mqtt_demo PRIVATE SmartHome::Mqtt SmartHome::Logging)
+    set_target_properties(smart_home_mqtt_demo PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(smart_home_mqtt_demo PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 option(SMART_HOME_BUILD_AUDIO_OWW_DEMO "Build the audio/OpenWakeWord console demo" ON)

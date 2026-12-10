@@ -795,12 +795,35 @@ const auto result = engine.interpret("Нафаня, включи лампу в �
 ```sh
 cmake -B build -S . -DSMART_HOME_BUILD_VOICE=ON \
   -DSMART_HOME_BUILD_STT=ON -DSMART_HOME_BUILD_NLU=ON -DSMART_HOME_BUILD_TTS=ON
-cmake --build build --target voice_tests audio_playback_tests -j 4
-ctest --test-dir build -R '^(voice_tests|audio_playback_tests)$' --output-on-failure
+cmake --build build --target smart_home runtime_voice_tests voice_tests audio_playback_tests -j 4
+ctest --test-dir build -R '^(runtime_voice_tests|voice_tests|audio_playback_tests)$' --output-on-failure
 ```
 
 Для сборки используйте SDK, описанные в разделах STT и NLU. Тесты
 конвейера используют подставные модели и аудиоустройства.
+
+Чтобы запустить голосовое управление вместе с консолью, передайте
+`./build/bin/smart_home --voice-config=voice.conf`. Пример содержимого
+`voice.conf` для локально установленных моделей приведён ниже.
+
+```ini
+oww-model=models/oww/nafanya.onnx
+stt-model=models/stt/model.onnx
+stt-tokens=models/stt/tokens.txt
+nlu-fast-model=models/nlu/encoder.onnx
+nlu-vocab=models/nlu/vocab.txt
+nlu-intents=models/nlu/intents.tsv
+nlu-llm-model=models/nlu/model.gguf
+tts-model=models/tts/model.onnx
+```
+
+Относительные пути отсчитываются от рабочего каталога процесса. Рядом с моделью
+ключевого слова должны лежать `melspectrogram.onnx` и `embedding_model.onnx`,
+либо их пути задаются через `oww-melspec` и `oww-embedding`.
+Параметры CLI имеют приоритет над окружением, а окружение — над файлом.
+При отсутствии голосовых настроек работает консоль. При сбое запущенного
+голосового тракта консоль выводит причину и продолжает принимать команды.
+[Параметры запуска](specs/runtime/spec.md#конфигурация-реализации)
 
 Приложение создаёт `VoicePipeline` с явными ссылками на модели, захват
 16000 Гц Mono по 80 мс, монофонический выход на частоте TTS, `Reactor` и
