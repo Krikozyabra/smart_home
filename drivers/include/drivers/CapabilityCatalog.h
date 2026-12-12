@@ -73,6 +73,8 @@ class CapabilityCatalog {
     static const Entry<double> &temperature();
     /// @brief Возвращает возможность чтения влажности.
     static const Entry<double> &humidity();
+    /// @brief Возвращает возможность чтения признака присутствия человека.
+    static const Entry<bool> &presence();
     /// @brief Возвращает возможность чтения состояния контакта.
     static const Entry<bool> &contact();
     /// @brief Возвращает возможность чтения уровня заряда.

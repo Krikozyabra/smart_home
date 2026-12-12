@@ -106,7 +106,7 @@ class RuntimeApp {
                 out.writeLine("Operations: on_off.get/set (true|false), "
                               "brightness.get/set (0..100), "
                               "color.get/set (R G B, 0..255), temperature.get, "
-                              "humidity.get, "
+                              "humidity.get, presence.get, "
                               "contact.get, battery.get, power.get");
             }));
         commands_.registerCommand(std::make_unique<ActionCommand>(

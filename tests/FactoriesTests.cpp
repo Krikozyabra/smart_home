@@ -24,7 +24,8 @@ int main() {
             "The protocol creator must initialize a bare twin");
 
     for (const auto *id : {"on_off", "brightness", "color", "temperature",
-                           "humidity", "contact", "battery", "power"}) {
+                           "humidity", "presence", "contact", "battery",
+                           "power"}) {
         driver.addCapability(id);
         const auto *entry = CapabilityCatalog::find(id);
         require(entry && entry->read(device) == entry->initial_value &&
@@ -33,6 +34,7 @@ int main() {
     }
     require(device.get(props::light::Brightness) == 50 &&
                 device.get(props::climate::Temperature) == 23.0 &&
+                device.get(props::security::Presence) == false &&
                 device.get(props::security::Battery) == 0,
             "Mixed capabilities must retain their own property defaults");
     driver.writeCapability("brightness", 72);
@@ -49,7 +51,7 @@ int main() {
         [&] { driver.writeCapability("temperature", 25.0); });
     expectException<std::invalid_argument>(
         [&] { UniversalDeviceDriver invalid(nullptr, record); });
-    require(descriptor.getCapabilities().size() == 8 &&
+    require(descriptor.getCapabilities().size() == 9 &&
                 device.get(props::light::Brightness) == 72,
             "Rejected operations must preserve values and capabilities");
 

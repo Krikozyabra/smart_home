@@ -172,6 +172,10 @@ std::optional<Value> decode(const std::string &id, json_object *root) {
     } else if (id == "color") {
         return decodeColor(field(root, "color"),
                            text(field(root, "color_mode")));
+    } else if (id == "presence") {
+        auto *value = field(root, "occupancy");
+        if (json_object_is_type(value, json_type_boolean))
+            return json_object_get_boolean(value) != 0;
     } else if (id == "contact") {
         auto *value = field(root, "contact");
         if (json_object_is_type(value, json_type_boolean))

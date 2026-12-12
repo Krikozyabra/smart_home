@@ -174,7 +174,8 @@ void testDeviceAndGroupOperations() {
 
     for (const std::string op :
          {"on_off.get", "brightness.get", "color.get", "temperature.get",
-          "humidity.get", "contact.get", "battery.get", "power.get"}) {
+          "humidity.get", "presence.get", "contact.get", "battery.get",
+          "power.get"}) {
         last.reset();
         expectLine(cli, sink, "device 1 " + op, CliStatus::Executed);
         require(last && last->id == op && last->type == OperationType::Read &&

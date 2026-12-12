@@ -57,7 +57,7 @@ WAL/journal-файлов. Фонового сохранения нет.
 
 ## Драйверы устройств
 
-`UniversalDeviceDriver` поддерживает восемь возможностей из
+`UniversalDeviceDriver` поддерживает девять возможностей из
 `CapabilityCatalog`. Регистрируйте функции создания по протоколу через
 `DriverFactoryRegistry::add`. Консольное приложение использует
 `createSimulatedDriver` для `simulated`.
@@ -67,6 +67,12 @@ WAL/journal-файлов. Фонового сохранения нет.
 подписки соответствующему драйверу через `adapter.applyTelemetry`.
 Для сборки требуется `json-c` 0.15 или новее, например `libjson-c-dev`
 в Debian. [Спецификация драйверов](specs/drivers/spec.md)
+
+Для датчика присутствия SONOFF SNZB-06P передайте `presence` в списке
+возможностей при регистрации устройства. После обработки сообщения с
+`occupancy: true` команда `device <id> presence.get` возвращает `true`.
+До первого принятого сообщения используется начальное `false` или значение
+из снимка. [Поле occupancy в Zigbee2MQTT](https://www.zigbee2mqtt.io/devices/SNZB-06P.html#occupancy-binary)
 
 ## Регистрация и восстановление устройств
 

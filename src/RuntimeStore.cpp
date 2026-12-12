@@ -147,6 +147,7 @@ bool prepareGraph(ontology::IOntologyStorage &graph) {
           ontology::AbilityRecord{"color", "Цвет", "lighting"},
           ontology::AbilityRecord{"temperature", "Температура", "climate"},
           ontology::AbilityRecord{"humidity", "Влажность", "climate"},
+          ontology::AbilityRecord{"presence", "Присутствие", "security"},
           ontology::AbilityRecord{"contact", "Контакт", "security"},
           ontology::AbilityRecord{"battery", "Заряд", "power"},
           ontology::AbilityRecord{"power", "Мощность", "power"}})

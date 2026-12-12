@@ -44,6 +44,7 @@ inline void seedCatalog(IOntologyStorage &graph) {
              AbilityRecord{"color", "Color", "lighting"},
              AbilityRecord{"temperature", "Temperature", "climate"},
              AbilityRecord{"humidity", "Humidity", "climate"},
+             AbilityRecord{"presence", "Presence", "security"},
              AbilityRecord{"contact", "Contact", "security"},
              AbilityRecord{"battery", "Battery", "power"},
              AbilityRecord{"power", "Power", "power"}})

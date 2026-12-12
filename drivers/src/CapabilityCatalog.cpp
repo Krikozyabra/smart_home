@@ -65,8 +65,9 @@ CapabilityCatalog::find(std::string_view capability_id) {
     static const Definition entries[] = {
         definition(onOff()),    definition(brightness()),
         definition(color()),    definition(temperature()),
-        definition(humidity()), definition(contact()),
-        definition(battery()),  definition(power())};
+        definition(humidity()), definition(presence()),
+        definition(contact()),  definition(battery()),
+        definition(power())};
     for (const auto &entry : entries)
         if (entry.descriptor.getId() == capability_id)
             return &entry;
@@ -174,6 +175,16 @@ const CapabilityCatalog::Entry<double> &CapabilityCatalog::humidity() {
                             ValueType::Float,
                             metadata(props::climate::Humidity)}),
         0.0};
+    return entry;
+}
+
+const CapabilityCatalog::Entry<bool> &CapabilityCatalog::presence() {
+    static const Entry<bool> entry{
+        props::security::Presence,
+        readOnlyCapability("presence", "Human presence", "Get detected presence",
+                           {"presence.parameter.bool", "Presence",
+                            ValueType::Boolean, BooleanMetadata{}}),
+        false};
     return entry;
 }
 

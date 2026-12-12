@@ -147,28 +147,35 @@ void confirmed(IMqttClient& client, MqttDeliveryToken token) {
 
 void zigbeeRoundTrip(LocalBroker &broker) {
     using namespace smart_home;
-    const std::string topic = "zigbee2mqtt/living_room/lamp";
+    const std::string physical_id = "living_room/mixed_device";
+    const auto topic = "zigbee2mqtt/" + physical_id;
     MosquittoClient client;
     Zigbee2Mqtt transport(client);
     DriverFactoryRegistry creators;
     creators.add("zigbee", transport.creator());
     device_management_test::GraphFixture fixture;
     InMemoryDeviceStorage storage;
-    const auto record = storage.insert("living_room/lamp", "zigbee", "Mixed device");
+    const auto record = [&] {
+        DeviceRegistry discovered;
+        DeviceManager manager(storage, creators, discovered, fixture.graph);
+        return manager.registerDiscoveredDevice(
+            physical_id, "zigbee", "Mixed device",
+            {"on_off", "brightness", "color", "temperature", "humidity",
+             "presence", "contact", "battery", "power"});
+    }();
     const auto id = record.local_id;
-    fixture.graph.addDevice({id, record.name});
-    for (const auto *capability : {"on_off", "brightness", "color", "temperature",
-                                   "humidity", "contact", "battery", "power"})
-        fixture.graph.addDeviceAbility(id, capability);
 
     DeviceRegistry registry;
     DeviceManager manager(storage, creators, registry, fixture.graph);
     CommandDispatcher dispatcher(registry);
     require(manager.restoreStoredDevices() == 1 && !client.isConnected(),
             "Zigbee must restore capabilities without contacting the broker");
-    require(dispatcher.execute({id, "brightness.get", {}}) == Value{50},
+    require(dispatcher.execute({id, "brightness.get", {}}) == Value{50} &&
+                dispatcher.execute({id, "presence.get", {}}) == Value{false},
             "A cold Zigbee device must provide its initial state");
     expectException<MqttException>([&] { dispatcher.execute({id, "on_off.set", {true}}); });
+    expectException<std::invalid_argument>(
+        [&] { dispatcher.execute({id, "presence.set", {true}}); });
 
     client.connect(broker.config());
     confirmed(client, client.subscribe(topic));
@@ -200,24 +207,30 @@ void zigbeeRoundTrip(LocalBroker &broker) {
         require(client.readFor(3s, message), "Zigbee telemetry did not arrive");
         return transport.applyTelemetry(driver, message);
     };
-    require(telemetry(R"({"state":"ON","brightness":191,"color":{"r":12,"g":34,"b":56},"temperature":27.5,"humidity":44.5,"contact":false,"battery":80,"power":2.75})"),
+    require(telemetry(R"({"state":"ON","brightness":191,"color":{"r":12,"g":34,"b":56},"temperature":27.5,"humidity":44.5,"occupancy":true,"contact":false,"battery":80,"power":2.75})"),
             "Valid telemetry must update the device");
     require(dispatcher.execute({id, "on_off.get", {}}) == Value{true} &&
                 dispatcher.execute({id, "brightness.get", {}}) == Value{75} &&
                 dispatcher.execute({id, "color.get", {}}) == Value{Color{12, 34, 56}} &&
                 dispatcher.execute({id, "temperature.get", {}}) == Value{27.5} &&
                 dispatcher.execute({id, "humidity.get", {}}) == Value{44.5} &&
+                dispatcher.execute({id, "presence.get", {}}) == Value{true} &&
                 dispatcher.execute({id, "contact.get", {}}) == Value{true} &&
                 dispatcher.execute({id, "battery.get", {}}) == Value{80} &&
                 dispatcher.execute({id, "power.get", {}}) == Value{2.75},
-            "Reads must return the decoded values of all eight capabilities");
+            "Reads must return the decoded values of all nine capabilities");
     require(!telemetry(R"({"state":"OFF"} trailing)") &&
+                !telemetry(R"({"occupancy":"false"})") &&
                 telemetry(R"({"temperature":210.0,"battery":"99","contact":true})") &&
                 dispatcher.execute({id, "on_off.get", {}}) == Value{true} &&
                 dispatcher.execute({id, "temperature.get", {}}) == Value{27.5} &&
                 dispatcher.execute({id, "battery.get", {}}) == Value{80} &&
+                dispatcher.execute({id, "presence.get", {}}) == Value{true} &&
                 dispatcher.execute({id, "contact.get", {}}) == Value{false},
             "Invalid data must preserve previous values and valid fields must apply");
+    require(telemetry(R"({"occupancy":false})") &&
+                dispatcher.execute({id, "presence.get", {}}) == Value{false},
+            "A SONOFF occupancy false report must clear detected presence");
     require(telemetry(R"({"color_mode":"hs","color":{"x":0.3127,"y":0.329,"hue":120,"saturation":100}})") &&
                 dispatcher.execute({id, "color.get", {}}) == Value{Color{0, 255, 0}},
             "Hue and saturation telemetry must convert to RGB");

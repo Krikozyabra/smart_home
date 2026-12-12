@@ -31,6 +31,8 @@ inline constexpr PropertyTag<int> Co2{"co2.ppm", 0, 5000, "ppm"}; ///< CO₂.
 /// @brief Свойства датчиков безопасности и их питания.
 namespace security {
 inline constexpr PropertyTag<bool> Motion{"motion.detected"}; ///< Движение.
+/// @brief Признак обнаруженного датчиком присутствия человека.
+inline constexpr PropertyTag<bool> Presence{"presence.detected"};
 inline constexpr PropertyTag<bool> Contact{"contact.open"};   ///< Контакт.
 inline constexpr PropertyTag<bool> Tamper{"security.tamper"}; ///< Вскрытие.
 inline constexpr PropertyTag<int> Battery{"battery.level", 0, 100,

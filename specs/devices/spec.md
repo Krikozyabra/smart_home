@@ -35,6 +35,7 @@ ID: Devices
   - `Co2` (`int`, диапазон `[0; 5000]`, единица `"ppm"`, ключ `"co2.ppm"`)
 - `security`:
   - `Motion` (`bool`, ключ `"motion.detected"`)
+  - `Presence` (`bool`, ключ `"presence.detected"`, последнее сообщённое датчиком состояние присутствия человека)
   - `Contact` (`bool`, ключ `"contact.open"`)
   - `Tamper` (`bool`, ключ `"security.tamper"`)
   - `Battery` (`int`, диапазон `[0; 100]`, единица `"%"`, ключ `"battery.level"`)
