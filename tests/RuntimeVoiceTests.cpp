@@ -1,8 +1,10 @@
+#include "DriversZigbeeClient.h"
 #include "PersistenceTestSupport.h"
 #include "RussianReplyFormatter.h"
 #include "VoiceOrchestrator.h"
 #include "VoiceTestSupport.h"
 #include "cli/StreamCliSink.h"
+#include "drivers/Zigbee2MqttCatalog.h"
 
 #include <iostream>
 #include <limits>
@@ -48,8 +50,9 @@ class ScriptedNlu final : public INluEngine {
 
 class Home {
   public:
-    explicit Home(const persistence::PersistenceConfig &config)
-        : store(config), devices(store, bus),
+    explicit Home(const persistence::PersistenceConfig &config,
+                  Zigbee2Mqtt *zigbee = nullptr)
+        : store(config), devices(store, bus, zigbee, zigbee != nullptr),
           pipeline(voiceConfig(), capture, playback, wake, recognizer, nlu, tts,
                    reactor, bus),
           orchestrator(pipeline, devices, bus, output),
@@ -320,6 +323,72 @@ void contextFailureDuringTurn(const persistence::PersistenceConfig &config) {
     h.devices.save(h.output);
     h.committed();
 }
+
+void zigbeeTurn(const persistence::PersistenceConfig &config) {
+    test::ZigbeeClient client;
+    Zigbee2MqttCatalog catalog;
+    Zigbee2Mqtt adapter(client, catalog);
+    Home h(config, &adapter);
+    h.devices.scan(h.output);
+    h.committed();
+
+    const std::string devices = R"([
+      {"ieee_address":"0x0000000000000001","friendly_name":"Лампа",
+       "type":"Router","supported":true,"interview_state":"SUCCESSFUL",
+       "definition":{"exposes":[{"type":"numeric","name":"brightness",
+                        "property":"brightness","access":7}]}},
+      {"ieee_address":"0x0000000000000002","friendly_name":"Светильник",
+       "type":"Router","supported":true,"interview_state":"SUCCESSFUL",
+       "definition":{"exposes":[{"type":"numeric","name":"brightness",
+                        "property":"brightness","access":5}]}}
+    ])";
+    const mqtt::MqttMessage catalog_message{"zigbee2mqtt/bridge/devices",
+                                            {devices.begin(), devices.end()}};
+    require(catalog.update(catalog_message),
+            "Cannot load the catalog for a voice turn");
+    const auto before = h.devices.homeContext();
+    unsigned changes = 0;
+    const auto subscription =
+        h.bus.subscribe<HomeChangedEvent>([&](const auto &) { ++changes; });
+    const auto reply = h.turn(
+        {AddOrUpdateRoomAction{"office", "Кабинет"},
+         AddDeviceRequestAction{"office", "Пожелание"},
+         GroupOperationAction{"", "brightness", "brightness.set", {75}}});
+    const auto after = h.devices.homeContext();
+    require(
+        reply.find("лайт один яркость семьдесят пять.") != reply.npos &&
+            reply.find("Лампа. Команда принята к отправке.") != reply.npos &&
+            reply.find("Светильник. Ошибка выполнения команды.") !=
+                reply.npos &&
+            client.publications.size() == 1 && changes == 1 &&
+            after.topology_revision == before.topology_revision + 1 &&
+            after.state_revision == before.state_revision + 1 &&
+            after.devices.size() == 5 && after.devices[3].room_id == "office" &&
+            after.devices[3].name == "Лампа" &&
+            std::get<int>(after.devices[3].properties.at("brightness.level")) ==
+                50,
+        "A mixed voice turn must distinguish per-target results and save once");
+    h.committed();
+
+    const std::string report = R"({"brightness":191})";
+    const auto lamp_id = after.devices[3].id;
+    const std::vector<mqtt::MqttMessage> reports{
+        {"zigbee2mqtt/Лампа", {report.begin(), report.end()}}};
+    require(h.devices.applyZigbee(reports, h.output) && changes == 2,
+            "Accepted telemetry must publish one home change");
+    h.committed();
+    require(h.turn({ReadStatusAction{lamp_id, "office", "brightness"}}) ==
+                "Лампа яркость семьдесят пять.",
+            "Voice read must speak the live reported value");
+    const auto request = h.nlu.requests.copy().back();
+    require(request.home.topology_revision == after.topology_revision &&
+                request.home.state_revision == after.state_revision + 1 &&
+                std::get<int>(request.home.devices[3].properties.at(
+                    "brightness.level")) == 75 &&
+                client.publications.size() == 1,
+            "Telemetry must refresh the voice context and local read must not "
+            "publish");
+}
 } // namespace
 
 int main() {
@@ -329,6 +398,7 @@ int main() {
         applyAndRestore({disk.path / "turns", ram.path, 1});
         clarificationAndFailure({disk.path / "dialogue", ram.path, 1});
         contextFailureDuringTurn({disk.path / "context", ram.path, 1});
+        zigbeeTurn({disk.path / "zigbee", ram.path, 1});
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

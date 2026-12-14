@@ -16,46 +16,7 @@ namespace {
 using namespace smart_home;
 using namespace smart_home::ontology;
 using device_management_test::GraphFixture;
-
-// Forward to the real graph, counting writes and injecting a single link failure.
-class ObservedGraph final : public IOntologyStorage {
-    IOntologyStorage &graph;
-public:
-    int nodes_added = 0, links_added = 0, dump_calls = 0, close_calls = 0;
-    int links_before_failure = -1;
-    explicit ObservedGraph(IOntologyStorage &value) : graph(value) {}
-    void addRoom(const RoomRecord &r) override { graph.addRoom(r); }
-    std::optional<RoomRecord> getRoom(const std::string &id) const override { return graph.getRoom(id); }
-    std::vector<RoomRecord> getAllRooms() const override { return graph.getAllRooms(); }
-    bool deleteRoom(const std::string &id) override { return graph.deleteRoom(id); }
-    void addDevice(const OntologyDeviceRecord &r) override { ++nodes_added; graph.addDevice(r); }
-    std::optional<OntologyDeviceRecord> getDevice(DeviceId id) const override { return graph.getDevice(id); }
-    std::vector<OntologyDeviceRecord> getAllDevices() const override { return graph.getAllDevices(); }
-    bool deleteDevice(DeviceId id) override { return graph.deleteDevice(id); }
-    void addAbility(const AbilityRecord &r) override { graph.addAbility(r); }
-    std::optional<AbilityRecord> getAbility(const std::string &id) const override { return graph.getAbility(id); }
-    std::vector<AbilityRecord> getAllAbilities() const override { return graph.getAllAbilities(); }
-    bool deleteAbility(const std::string &id) override { return graph.deleteAbility(id); }
-    void assignDeviceToRoom(DeviceId, const std::string &) override { throw std::logic_error("Manager must not assign rooms"); }
-    void removeDeviceFromRoom(DeviceId) override { throw std::logic_error("Manager must not remove rooms"); }
-    std::optional<RoomRecord> getDeviceRoom(DeviceId id) const override { return graph.getDeviceRoom(id); }
-    std::vector<OntologyDeviceRecord> getDevicesInRoom(const std::string &id) const override { return graph.getDevicesInRoom(id); }
-    void addDeviceAbility(DeviceId id, const std::string &ability) override {
-        if (links_before_failure == 0) {
-            links_before_failure = -1;
-            throw std::runtime_error("Injected link failure");
-        }
-        if (links_before_failure > 0) --links_before_failure;
-        graph.addDeviceAbility(id, ability);
-        ++links_added;
-    }
-    void removeDeviceAbility(DeviceId id, const std::string &ability) override { graph.removeDeviceAbility(id, ability); }
-    std::vector<AbilityRecord> getDeviceAbilities(DeviceId id) const override { return graph.getDeviceAbilities(id); }
-    std::vector<OntologyDeviceRecord> getDevicesWithAbility(const std::string &id) const override { return graph.getDevicesWithAbility(id); }
-    std::optional<DeviceOntologyDetails> getDeviceDetails(DeviceId id) const override { return graph.getDeviceDetails(id); }
-    void dumpToFile(const std::string&) override { ++dump_calls; throw std::logic_error("Manager must not dump"); }
-    void close() override { ++close_calls; throw std::logic_error("Manager must not close"); }
-};
+using device_management_test::ObservedGraph;
 
 struct FactoryFailure : std::runtime_error { using std::runtime_error::runtime_error; };
 class FixedLightDriver final : public DeviceDriverBase {

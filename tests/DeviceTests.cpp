@@ -89,6 +89,27 @@ void rawProperties() {
             "Removing the stored property must empty the dictionary");
 }
 
+void propertySources() {
+    Device device(1, "Lamp");
+    const auto level = props::light::Brightness;
+    require(!device.propertySource(level.key), "Missing property has no source");
+    expectException<std::invalid_argument>([&] { device.propertySource(""); });
+    device.set(level, 50, PropertySource::Initial);
+    const auto values = device.getProperties();
+    device.setProperty(level.key, 50, PropertySource::Restored);
+    require(device.propertySource(level.key) == PropertySource::Restored &&
+                device.getProperties() == values,
+            "Restoring the default must not change the snapshot of values");
+    expectException<std::invalid_argument>([&] { device.set(level, 101); });
+    require(device.propertySource(level.key) == PropertySource::Restored,
+            "An invalid value must not change the source");
+    device.set(level, 50);
+    Device moved(std::move(device));
+    require(moved.propertySource(level.key) == PropertySource::Current &&
+                moved.removeProperty(level.key) && !moved.propertySource(level.key),
+            "Sources must follow properties through writes, moves and removal");
+}
+
 void typedProperties() {
     Device device(1, "Device");
     constexpr auto brightness = props::light::Brightness;
@@ -167,6 +188,7 @@ void views() {
 int main() {
     identityAndMoves();
     rawProperties();
+    propertySources();
     typedProperties();
     views();
 }

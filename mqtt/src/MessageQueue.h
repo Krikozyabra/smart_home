@@ -58,6 +58,13 @@ public:
         stopped_ = true;
         ready_.notify_all();
     }
+    std::size_t discard() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto count = messages_.size();
+        messages_.clear();
+        bytes_ = 0;
+        return count;
+    }
     std::uint64_t dropped() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         return dropped_;

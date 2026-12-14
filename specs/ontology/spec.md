@@ -96,6 +96,11 @@ ID: Ontology
 | `max_threads` | 2 | Не меньше 1; число потоков движка |
 | `allow_disk_fallback` | `false` | Явное разрешение рабочей копии рядом с постоянным файлом |
 
+На AArch64 проверка SDK при сборке, хранилище и тесты задают LadybugDB
+`maxDBSize` в 16 ГиБ. На Raspberry Pi 4B ядро отклоняет стандартное
+отображение 8 ТиБ. Этот предел размера базы задаёт резерв виртуальных
+адресов. Размер буферного пула по-прежнему задаёт `max_buffer_pool_bytes`.
+
 `configFromEnvironment()` заменяет значения по умолчанию из
 `SMART_HOME_ONTOLOGY_PATH` (устанавливает `database_path` и `dump_path`),
 `SMART_HOME_ONTOLOGY_RAM_DIR`, `SMART_HOME_ONTOLOGY_ALLOW_DISK_FALLBACK`

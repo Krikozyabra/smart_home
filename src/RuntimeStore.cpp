@@ -109,7 +109,8 @@ void restoreProperties(SQLiteDeviceStorage &storage, DeviceRegistry &registry,
                 std::holds_alternative<double>(value);
             if (!archived_temperature && !entry.accepts(value))
                 throw std::runtime_error("Invalid saved device property.");
-            driver.device().setProperty(entry.key(), value);
+            driver.device().setProperty(entry.key(), value,
+                                        PropertySource::Restored);
         }
     }
 }

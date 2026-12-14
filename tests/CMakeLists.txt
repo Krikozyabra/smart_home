@@ -67,6 +67,23 @@ NAME factories_tests
 COMMAND factories_tests
 )
 
+add_executable(drivers_zigbee_tests
+    DriversZigbeeTests.cpp
+    DriversZigbeeTopicsTests.cpp
+    DriversZigbeeJsonTests.cpp
+    DriversZigbeeIdentityTests.cpp
+    DriversZigbeeExposesTests.cpp
+    DriversZigbeeCommandsTests.cpp
+    DriversZigbeeTelemetryTests.cpp
+    DriversZigbeeReportsTests.cpp
+)
+target_compile_definitions(drivers_zigbee_tests PRIVATE
+    ZIGBEE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/drivers/zigbee2mqtt")
+target_include_directories(drivers_zigbee_tests PRIVATE ${PROJECT_SOURCE_DIR}/drivers/src)
+target_link_libraries(drivers_zigbee_tests PRIVATE SmartHome::Drivers
+    SmartHome::Execution SmartHome::Mqtt SmartHome::Registry PkgConfig::JSON_C)
+add_test(NAME drivers_zigbee_tests COMMAND drivers_zigbee_tests)
+
 add_executable(device_registry_tests
 DeviceRegistryTests.cpp
 )
@@ -143,6 +160,20 @@ add_test(
     NAME discovery_service_tests
     COMMAND discovery_service_tests
 )
+
+add_executable(zigbee_discovery_tests
+    Zigbee2MqttDiscoveryTests.cpp
+    Zigbee2MqttSourceTests.cpp
+    Zigbee2MqttRegistrationTests.cpp
+)
+target_compile_definitions(zigbee_discovery_tests PRIVATE
+    ZIGBEE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/drivers/zigbee2mqtt")
+target_link_libraries(zigbee_discovery_tests PRIVATE
+    SmartHome::Discovery SmartHome::DeviceManagement SmartHome::Storage
+    SmartHome::Registry SmartHome::Drivers)
+set_target_properties(zigbee_discovery_tests PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+add_test(NAME zigbee_discovery_tests COMMAND zigbee_discovery_tests)
 
 add_executable(logging_tests LoggingTests.cpp)
 target_include_directories(logging_tests PRIVATE ${PROJECT_SOURCE_DIR}/logging/src)
@@ -364,9 +395,36 @@ endif()
 add_runtime_app(runtime_test_app smart_home_runtime_testing SmartHome::PersistenceTesting ON)
 add_executable(runtime_config_tests RuntimeConfigTests.cpp)
 target_link_libraries(runtime_config_tests PRIVATE smart_home_runtime_testing
-    SmartHome::PersistenceTesting SmartHome::Platform $<TARGET_NAME_IF_EXISTS:SmartHome::Voice>)
+    SmartHome::PersistenceTesting SmartHome::Platform SmartHome::Drivers
+    $<TARGET_NAME_IF_EXISTS:SmartHome::Voice>)
 set_target_properties(runtime_config_tests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 add_test(NAME runtime_config_tests COMMAND runtime_config_tests)
+function(add_runtime_zigbee_test name source)
+    add_executable(${name} ${source})
+    target_compile_definitions(${name} PRIVATE
+        ZIGBEE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/drivers/zigbee2mqtt")
+    target_link_libraries(${name} PRIVATE smart_home_runtime_testing
+        SmartHome::PersistenceTesting SmartHome::Cli SmartHome::Platform SmartHome::Events
+        SmartHome::Discovery SmartHome::Execution SmartHome::Drivers SmartHome::Mqtt
+        SmartHome::Logging $<TARGET_NAME_IF_EXISTS:SmartHome::Voice>)
+    target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(${name} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+endfunction()
+add_runtime_zigbee_test(runtime_zigbee_controller_tests RuntimeZigbeeControllerTests.cpp)
+add_runtime_zigbee_test(runtime_zigbee_session_tests RuntimeZigbeeSessionTests.cpp)
+if(TARGET mqtt_integration_tests)
+    find_program(SMART_HOME_MOSQUITTO_PUB NAMES mosquitto_pub)
+    find_program(SMART_HOME_MOSQUITTO_SUB NAMES mosquitto_sub)
+    if(SMART_HOME_MOSQUITTO_PUB AND SMART_HOME_MOSQUITTO_SUB)
+        add_test(NAME runtime_zigbee_integration_tests
+            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/RuntimeZigbeeTests.py
+                $<TARGET_FILE:runtime_test_app> ${SMART_HOME_MOSQUITTO_EXECUTABLE}
+                ${SMART_HOME_MOSQUITTO_PUB} ${SMART_HOME_MOSQUITTO_SUB})
+        set_tests_properties(runtime_zigbee_integration_tests PROPERTIES TIMEOUT 120)
+    endif()
+endif()
 if(TARGET SmartHome::Voice)
     add_executable(runtime_voice_tests RuntimeVoiceTests.cpp)
     target_link_libraries(runtime_voice_tests PRIVATE smart_home_runtime_testing

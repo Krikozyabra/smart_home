@@ -39,6 +39,19 @@ public:
     virtual bool isConnected() const noexcept = 0;
     /** @brief Получает состояние. @return Текущее состояние подключения. */
     virtual MqttConnectionState state() const noexcept = 0;
+    /** @brief Атомарно читает состояние и номер соединения.
+     * @return Собственный снимок; номер живёт до следующего успешного CONNACK.
+     * Реализации без учёта соединений возвращают номер 0.
+     */
+    virtual MqttConnectionSnapshot connectionSnapshot() const noexcept { return {state()}; }
+    /** @brief Получает состояние последнего запроса подписки на фильтр.
+     * @param topicFilter Точный фильтр, переданный при подписке.
+     * @return Собственный снимок; результат не расходует токен и доступен повторно.
+     * Нет намерения подписки или реализации — Unknown. При потере связи — Cancelled.
+     */
+    virtual MqttSubscriptionSnapshot subscriptionSnapshot([[maybe_unused]] std::string_view topicFilter) const noexcept {
+        return {connectionSnapshot().connectionId, {}};
+    }
     /** @brief Отправляет запрос публикации, не дожидаясь подтверждения.
      * @param topic Непустая тема без NUL и подстановок.
      * @param payload Произвольные байты; библиотека копирует их до возврата.
@@ -51,6 +64,23 @@ public:
     virtual MqttDeliveryToken publish(std::string_view topic,
         const std::vector<std::uint8_t>& payload,
         MqttQoS qos = MqttQoS::AtMostOnce, bool retain = false) = 0;
+    /** @brief Принимает запрос публикации только в указанном соединении.
+     * @param connectionId Ненулевой номер из предшествующего снимка.
+     * @param topic Непустая тема без NUL и подстановок.
+     * @param payload Полезная нагрузка, копируется до возврата.
+     * @param qos Уровень QoS 0, 1 или 2.
+     * @param retain Сохранить сообщение на брокере.
+     * @return Собственный токен операции.
+     * @throws std::invalid_argument Некорректная тема, QoS или размер.
+     * @throws MqttException Соединение изменилось, операция не поддерживается или публикация не принята.
+     * @details Проверка номера и передача запроса выполняются до открытия нового сеанса.
+     * Протокольные повторы уже принятых публикаций подчиняются обычным правилам QoS.
+     */
+    virtual MqttDeliveryToken publishInConnection([[maybe_unused]] MqttConnectionId connectionId,
+        [[maybe_unused]] std::string_view topic, [[maybe_unused]] const std::vector<std::uint8_t>& payload,
+        [[maybe_unused]] MqttQoS qos = MqttQoS::AtMostOnce, [[maybe_unused]] bool retain = false) {
+        throw MqttException("MQTT connection-scoped publication is not supported.");
+    }
     /** @brief Запрашивает подписку; успешный возврат не означает успешный SUBACK.
      * @param topicFilter Фильтр; допускаются корректные '+' и '#'.
      * @param qos Запрошенный максимум QoS.
@@ -60,6 +90,18 @@ public:
      */
     virtual MqttDeliveryToken subscribe(std::string_view topicFilter,
         MqttQoS qos = MqttQoS::AtMostOnce) = 0;
+    /** @brief Принимает запрос подписки только в указанном соединении.
+     * @param connectionId Ненулевой номер из предшествующего снимка.
+     * @param topicFilter Непустой корректный MQTT-фильтр.
+     * @param qos Запрошенный максимум QoS.
+     * @return Токен SUBACK; при принятии запроса запоминается намерение подписки.
+     * @throws std::invalid_argument Некорректный фильтр или QoS.
+     * @throws MqttException Соединение изменилось, операция не поддерживается или подписка не принята.
+     */
+    virtual MqttDeliveryToken subscribeInConnection([[maybe_unused]] MqttConnectionId connectionId,
+        [[maybe_unused]] std::string_view topicFilter, [[maybe_unused]] MqttQoS qos = MqttQoS::AtMostOnce) {
+        throw MqttException("MQTT connection-scoped subscription is not supported.");
+    }
     /** @brief Запрашивает отписку; требуется активное соединение.
      * @param topicFilter Фильтр подписки.
      * @return Токен UNSUBACK.
@@ -72,6 +114,18 @@ public:
      * @return true при наличии сообщения.
      */
     virtual bool tryRead(MqttMessage& outMessage) = 0;
+    /** @brief Отбрасывает сообщения, уже помещённые во входящую очередь.
+     * @return Количество отброшенных сообщений; счётчик droppedMessages не меняется.
+     * @details MosquittoClient очищает очередь атомарно относительно записи и чтения.
+     */
+    virtual std::size_t discardQueuedMessages() noexcept {
+        std::size_t discarded = 0;
+        try {
+            MqttMessage message;
+            while (tryRead(message)) ++discarded;
+        } catch (...) {}
+        return discarded;
+    }
     /** @brief Читает сообщение с ограничением времени.
      * @param timeout Неотрицательная длительность ожидания.
      * @param[out] outMessage Сообщение; при false не изменяется.

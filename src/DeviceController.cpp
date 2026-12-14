@@ -34,18 +34,40 @@ std::vector<std::unique_ptr<IDeviceDiscoverySource>> simulatedSources() {
     return sources;
 }
 
-auto topology(RuntimeStore &store) {
-    return std::make_tuple(store.inventory().getAll().size(),
+auto topology(RuntimeStore &store, const DeviceRegistry &registry) {
+    const auto records = store.inventory().getAll();
+    // A driver can acquire a capability before graph registration fails.
+    std::map<DeviceId, std::vector<std::string>> capabilities;
+    for (const auto &record : records) {
+        if (const auto *driver = registry.find(record.local_id)) {
+            auto &ids = capabilities[record.local_id];
+            for (const auto &capability :
+                 driver->descriptor().getCapabilities())
+                ids.push_back(capability.getId());
+        }
+    }
+    return std::make_tuple(records.size(), std::move(capabilities),
                            store.graph().getAllRooms(),
                            snapshotDevices(store.graph()));
 }
 } // namespace
 
-DeviceController::DeviceController(RuntimeStore &store, events::EventBus &bus)
+DeviceController::DeviceController(RuntimeStore &store, events::EventBus &bus,
+                                   Zigbee2Mqtt *adapter, bool discover_zigbee)
     : store_(store), bus_(bus),
       manager_(store.inventory(), factories_, registry_, store.graph()),
-      discovery_(manager_, simulatedSources()), dispatcher_(registry_) {
+      discovery_(manager_, simulatedSources()), dispatcher_(registry_),
+      zigbee_(adapter) {
     factories_.add("simulated", createSimulatedDriver);
+    if (zigbee_)
+        factories_.add("zigbee", zigbee_->creator());
+    if (discover_zigbee) {
+        if (!zigbee_)
+            throw std::invalid_argument(
+                "Zigbee2MQTT discovery needs an adapter.");
+        zigbee_discovery_.emplace(*zigbee_, manager_, store_.inventory(),
+                                  registry_);
+    }
     initial_save_pending_ = store_.restore(manager_, registry_);
     initial_save_pending_ =
         assignRooms(std::nullopt, {}) || initial_save_pending_;
@@ -60,6 +82,15 @@ std::string_view DeviceController::category(DeviceId id) const {
     if (!driver)
         throw std::runtime_error("Inventory driver missing.");
     return cli::deviceCategory(driver->descriptor());
+}
+
+bool DeviceController::isZigbee(const IDeviceDriver &driver) {
+    if (!zigbee_)
+        return false;
+    const auto &descriptor = driver.descriptor();
+    const auto record = store_.inventory().findByPhysicalId(
+        descriptor.getPhysicalId(), "zigbee");
+    return record && record->local_id == descriptor.getLocalId();
 }
 
 bool DeviceController::assignRooms(
@@ -92,8 +123,37 @@ DeviceController::discover(const std::optional<std::string> &preferred_room) {
     const auto previous = preferred_room ? store_.inventory().getAll()
                                          : std::vector<DeviceRecord>{};
     auto report = discovery_.scanOnce();
-    assignRooms(preferred_room, previous);
+    if (!zigbee_discovery_) {
+        assignRooms(preferred_room, previous);
+        return report;
+    }
+
+    auto zigbee_report = discoverZigbee(true, preferred_room, previous);
+    for (auto &error : zigbee_report.errors) {
+        error.source_index += report.sources_attempted;
+        report.errors.push_back(std::move(error));
+    }
+    report.sources_attempted += zigbee_report.sources_attempted;
+    report.sources_succeeded += zigbee_report.sources_succeeded;
+    report.devices_found += zigbee_report.devices_found;
+    report.devices_processed += zigbee_report.devices_processed;
     return report;
+}
+
+DiscoveryReport DeviceController::discoverZigbee(
+    bool force, const std::optional<std::string> &preferred_room,
+    const std::vector<DeviceRecord> &previous) {
+    if (!zigbee_discovery_)
+        throw std::logic_error("Zigbee2MQTT discovery is disabled.");
+    try {
+        auto report = force ? zigbee_discovery_->scanOnce()
+                            : zigbee_discovery_->reconcile();
+        assignRooms(preferred_room, previous);
+        return report;
+    } catch (...) {
+        zigbee_->suspendRoutes();
+        throw;
+    }
 }
 
 void DeviceController::list(cli::ICliOutputSink &output) {
@@ -109,18 +169,39 @@ void DeviceController::show(DeviceId id, cli::ICliOutputSink &output) {
     const auto details = store_.graph().getDeviceDetails(id);
     if (!details)
         throw std::invalid_argument("Unknown device ID.");
+    const auto *driver = registry_.find(id);
+    if (!driver)
+        throw std::runtime_error("Inventory driver missing.");
+    const bool zigbee = isZigbee(*driver);
     cli::writeDeviceSummary(output, id, details->device.name, category(id),
                             details->room_id);
+    std::string operations = "Operations:";
     for (const auto &ability : details->ability_ids) {
+        const auto *descriptor = driver->descriptor().findCapability(ability);
+        if (!descriptor)
+            throw std::runtime_error(
+                "Graph capability missing from device driver.");
         const auto value =
             dispatcher_.execute(Command(id, ability + ".get", {}));
         cli::writeDeviceProperty(output, ability, value.value());
+        for (const auto &operation : descriptor->getOperations()) {
+            if (operation.getType() == OperationType::Read || !zigbee ||
+                (zigbee_discovery_ && zigbee_->canWrite(*driver, ability)))
+                operations += " " + operation.getId();
+        }
     }
+    output.writeLine(operations);
 }
 
 bool DeviceController::prepareSave(persistence::Reservation &slot,
                                    cli::ICliOutputSink &output) {
     return store_.prepare(slot, registry_, output);
+}
+
+void DeviceController::Batch::rememberProperties(IDeviceDriver &driver) {
+    const auto id = driver.descriptor().getLocalId();
+    if (original_properties.find(id) == original_properties.end())
+        original_properties.emplace(id, driver.device().getProperties());
 }
 
 DeviceController::SaveStatus
@@ -137,9 +218,9 @@ DeviceController::runBatch(Effects effects, cli::ICliOutputSink &output,
     if (effects.write || effects.topology)
         persistence::nextRevision(
             store_.revision()); // Check before the first mutation.
-    std::optional<decltype(topology(store_))> before;
+    std::optional<decltype(topology(store_, registry_))> before;
     if (effects.topology)
-        before.emplace(topology(store_));
+        before.emplace(topology(store_, registry_));
 
     std::exception_ptr error;
     try {
@@ -150,14 +231,22 @@ DeviceController::runBatch(Effects effects, cli::ICliOutputSink &output,
     bool topology_changed = effects.topology;
     bool state_changed = effects.write;
     try {
-        topology_changed = before && *before != topology(store_);
+        topology_changed = before && *before != topology(store_, registry_);
         state_changed = std::any_of(
             batch.original_properties.begin(), batch.original_properties.end(),
             [&](const auto &entry) {
                 auto *driver = registry_.find(entry.first);
                 if (!driver)
                     throw std::runtime_error("Inventory driver missing.");
-                return driver->device().getProperties() != entry.second;
+                const auto &current = driver->device().getProperties();
+                // Newly discovered properties belong to the topology change.
+                return std::any_of(entry.second.begin(), entry.second.end(),
+                                   [&](const auto &property) {
+                                       const auto found =
+                                           current.find(property.first);
+                                       return found == current.end() ||
+                                              found->second != property.second;
+                                   });
             });
     } catch (...) {
         // A partial change whose extent cannot be read must still go through
@@ -197,6 +286,8 @@ void DeviceController::scan(cli::ICliOutputSink &output) {
                 "Scan: " + std::to_string(report.devices_processed) +
                 " processed, " + std::to_string(report.errors.size()) +
                 " errors");
+            for (const auto &error : report.errors)
+                output.writeError("Scan error: " + error.message);
         } catch (const std::exception &) {
             output.writeError(
                 "Error: scan incomplete; changes remain in RAM. Retry scan.");
@@ -209,26 +300,77 @@ void DeviceController::scan(cli::ICliOutputSink &output) {
             "Error: snapshot queue full; scan rejected before execution.");
 }
 
+bool DeviceController::reconcileZigbee(cli::ICliOutputSink &output) {
+    const auto status = runBatch({false, true, false}, output, [&](Batch &) {
+        const auto report = discoverZigbee(false, std::nullopt, {});
+        if (!report.errors.empty())
+            throw std::runtime_error(report.errors.front().message);
+    });
+    return status != SaveStatus::Busy;
+}
+
+bool DeviceController::applyZigbee(
+    const std::vector<mqtt::MqttMessage> &messages, cli::ICliOutputSink &output,
+    const std::function<void(const Zigbee2MqttUpdate &)> &on_report) {
+    if (!zigbee_discovery_)
+        throw std::logic_error("Zigbee2MQTT discovery is disabled.");
+    if (messages.empty())
+        return true;
+    const auto status =
+        runBatch({true, false, false}, output, [&](Batch &batch) {
+            for (const auto &message : messages) {
+                for (const auto &update : zigbee_->decodeTelemetry(message)) {
+                    const auto id =
+                        zigbee_->activeDeviceId(update.physicalId());
+                    if (!id)
+                        continue;
+                    auto *driver = registry_.find(*id);
+                    if (!driver)
+                        throw std::runtime_error("Inventory driver missing.");
+                    batch.rememberProperties(*driver);
+                    if (zigbee_->applyUpdate(*driver, update) && on_report)
+                        on_report(update);
+                }
+            }
+        });
+    return status != SaveStatus::Busy;
+}
+
+void DeviceController::requestZigbeeState(DeviceId id,
+                                          const std::string &capability_id) {
+    const auto *driver = registry_.find(id);
+    if (!driver || !isZigbee(*driver))
+        throw std::invalid_argument("Unknown Zigbee2MQTT device.");
+    if (!zigbee_discovery_)
+        throw std::runtime_error(
+            "Zigbee2MQTT route unavailable: integration disabled.");
+    zigbee_->requestState(*driver, capability_id);
+}
+
 void DeviceController::save(cli::ICliOutputSink &output) {
     if (runBatch({false, false, true}, output, [](Batch &) {}) ==
         SaveStatus::Busy)
         throw std::runtime_error("Snapshot queue full; save was not queued.");
 }
 
-std::optional<Value>
+DeviceController::CommandResult
 DeviceController::dispatch(Batch &batch, DeviceId id,
                            const cli::DeviceOperation &operation) {
 #ifdef SMART_HOME_RUNTIME_TESTING
     PERSISTENCE_TEST_POINT(("target-" + std::to_string(id)).c_str(),
                            store_.revision());
 #endif
-    if (operation.type == OperationType::Write) {
-        if (auto *driver = registry_.find(id))
-            batch.original_properties.try_emplace(
-                id, driver->device().getProperties());
-    }
-    return dispatcher_.execute(
+    auto *driver =
+        operation.type == OperationType::Write ? registry_.find(id) : nullptr;
+    const bool zigbee_write = driver && isZigbee(*driver);
+    if (zigbee_write && !zigbee_discovery_)
+        throw std::runtime_error(
+            "Zigbee2MQTT route unavailable: integration disabled.");
+    if (driver && !zigbee_write)
+        batch.rememberProperties(*driver);
+    auto result = dispatcher_.execute(
         Command(id, std::string(operation.id), operation.arguments));
+    return {std::move(result), zigbee_write};
 }
 
 void DeviceController::executeDevices(const std::vector<DeviceId> &targets,
@@ -240,11 +382,18 @@ void DeviceController::executeDevices(const std::vector<DeviceId> &targets,
             for (const auto id : targets) {
                 try {
                     const auto result = dispatch(batch, id, operation);
-                    cli::writeDeviceResult(output, id, operation.id, result);
+                    if (result.accepted_for_mqtt) {
+                        output.writeLine("Device " + std::to_string(id) + " " +
+                                         std::string(operation.id) +
+                                         ": accepted for MQTT publication");
+                    } else {
+                        cli::writeDeviceResult(output, id, operation.id,
+                                               result.value);
+                    }
                 } catch (const std::exception &error) {
                     cli::writeDeviceError(output, id, error.what());
                     logging::log(logging::Level::Warn, "Runtime",
-                                 "Device command failed.");
+                                 "Device command failed.", {id, operation.id});
                 }
             }
         });

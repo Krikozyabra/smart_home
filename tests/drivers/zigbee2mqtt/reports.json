@@ -1,0 +1,56 @@
+[
+  {
+    "topic": "zigbee2mqtt/living_room/lamp",
+    "payload": {"state": "ON", "brightness": 191, "color_mode": "hs", "color": {"hue": 120, "saturation": 100}},
+    "expected": {
+      "0x0000000000000001": {"on_off.state": true, "brightness.level": 75, "color.rgb": [0, 255, 0]}
+    }
+  },
+  {
+    "topic": "zigbee2mqtt/hall/relay",
+    "payload": {"state_l1": "ON", "state_l2": "OFF"},
+    "expected": {
+      "0x0000000000000002/ep/l1": {"on_off.state": true},
+      "0x0000000000000002/ep/l2": {"on_off.state": false}
+    }
+  },
+  {
+    "topic": "zigbee2mqtt/hall/relay",
+    "payload": {"state_l2": "ON"},
+    "expected": {
+      "0x0000000000000002/ep/l2": {"on_off.state": true}
+    }
+  },
+  {
+    "topic": "zigbee2mqtt/bedroom/climate",
+    "payload": {"temperature": 21.75, "humidity": 43.5, "battery": 81},
+    "expected": {
+      "0x0000000000000003": {"temperature.celsius": 21.75, "humidity.percent": 43.5, "battery.level": 81}
+    }
+  },
+  {
+    "topic": "zigbee2mqtt/hall/presence",
+    "payload": {"occupancy": true},
+    "expected": {"0x0000000000000004": {"presence.detected": true}}
+  },
+  {
+    "topic": "zigbee2mqtt/hall/presence",
+    "payload": {"occupancy": false},
+    "expected": {"0x0000000000000004": {"presence.detected": false}}
+  },
+  {
+    "topic": "zigbee2mqtt/hall/door",
+    "payload": {"contact": false},
+    "expected": {"0x0000000000000005": {"contact.open": true}}
+  },
+  {
+    "topic": "zigbee2mqtt/hall/door",
+    "payload": {"contact": true},
+    "expected": {"0x0000000000000005": {"contact.open": false}}
+  },
+  {
+    "topic": "zigbee2mqtt/kitchen/plug",
+    "payload": {"state": "ON", "power": 12.5, "device_temperature": 32},
+    "expected": {"0x0000000000000006": {"on_off.state": true, "power.active_power": 12.5}}
+  }
+]

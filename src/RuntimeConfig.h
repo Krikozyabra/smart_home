@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include "drivers/Zigbee2MqttConfig.h"
+#include "mqtt/MqttConfig.h"
 #include "persistence/PersistenceConfig.h"
 
 #ifdef SMART_HOME_HAS_VOICE
@@ -13,9 +15,9 @@
 #include "stt/SttConfig.h"
 #include "tts/TtsConfig.h"
 #include "voice/VoiceConfig.h"
-#include <optional>
 #endif
 
+#include <optional>
 #include <vector>
 
 namespace smart_home::runtime {
@@ -33,9 +35,16 @@ struct VoiceSettings {
 };
 #endif
 
-/// Владеет настройками одного запуска. Пустое поле voice выбирает консоль.
+/// Проверенные настройки выделенного клиента и одного моста Zigbee2MQTT.
+struct ZigbeeSettings {
+    mqtt::MqttConfig mqtt;
+    Zigbee2MqttConfig bridge;
+};
+
+/// Владеет настройками одного запуска. Без zigbee соединение не открывается.
 struct RuntimeConfig {
     persistence::PersistenceConfig persistence;
+    std::optional<ZigbeeSettings> zigbee;
 #ifdef SMART_HOME_HAS_VOICE
     std::optional<VoiceSettings> voice;
 #endif

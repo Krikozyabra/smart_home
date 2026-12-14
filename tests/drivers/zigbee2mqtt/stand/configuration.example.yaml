@@ -1,0 +1,20 @@
+version: 4
+mqtt:
+  server: mqtt://mosquitto:1883
+  base_topic: zigbee2mqtt
+serial:
+  port: /dev/ttyZigbee
+  adapter: ember
+  baudrate: 115200
+  rtscts: false
+advanced:
+  network_key: GENERATE
+  pan_id: GENERATE
+  ext_pan_id: GENERATE
+  log_output:
+    - console
+  log_level: warning
+frontend:
+  enabled: true
+homeassistant:
+  enabled: false

@@ -37,16 +37,29 @@ public:
     bool isConnected() const noexcept override;
     /// @copydoc IMqttClient::state
     MqttConnectionState state() const noexcept override;
+    /// @copydoc IMqttClient::connectionSnapshot
+    MqttConnectionSnapshot connectionSnapshot() const noexcept override;
+    /// @copydoc IMqttClient::subscriptionSnapshot
+    MqttSubscriptionSnapshot subscriptionSnapshot(std::string_view topicFilter) const noexcept override;
     /// @copydoc IMqttClient::publish
     MqttDeliveryToken publish(std::string_view topic, const std::vector<std::uint8_t>& payload,
         MqttQoS qos = MqttQoS::AtMostOnce, bool retain = false) override;
+    /// @copydoc IMqttClient::publishInConnection
+    MqttDeliveryToken publishInConnection(MqttConnectionId connectionId, std::string_view topic,
+        const std::vector<std::uint8_t>& payload,
+        MqttQoS qos = MqttQoS::AtMostOnce, bool retain = false) override;
     /// @copydoc IMqttClient::subscribe
     MqttDeliveryToken subscribe(std::string_view topicFilter,
+        MqttQoS qos = MqttQoS::AtMostOnce) override;
+    /// @copydoc IMqttClient::subscribeInConnection
+    MqttDeliveryToken subscribeInConnection(MqttConnectionId connectionId, std::string_view topicFilter,
         MqttQoS qos = MqttQoS::AtMostOnce) override;
     /// @copydoc IMqttClient::unsubscribe
     MqttDeliveryToken unsubscribe(std::string_view topicFilter) override;
     /// @copydoc IMqttClient::tryRead
     bool tryRead(MqttMessage& outMessage) override;
+    /// @copydoc IMqttClient::discardQueuedMessages
+    std::size_t discardQueuedMessages() noexcept override;
     /// @copydoc IMqttClient::readFor
     bool readFor(std::chrono::milliseconds timeout, MqttMessage& outMessage) override;
     /// @copydoc IMqttClient::waitForOperation

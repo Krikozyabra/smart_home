@@ -1,10 +1,18 @@
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(JSON_C REQUIRED IMPORTED_TARGET json-c>=0.15)
+pkg_check_modules(JSON_C REQUIRED IMPORTED_TARGET GLOBAL json-c>=0.15)
 
 add_library(smart_home_drivers STATIC
     src/CapabilityCatalog.cpp
     src/UniversalDeviceDriver.cpp
     src/Zigbee2Mqtt.cpp
+    src/Zigbee2MqttConfig.cpp
+    src/Zigbee2MqttTopics.cpp
+    src/Zigbee2MqttJson.cpp
+    src/Zigbee2MqttIdentity.cpp
+    src/Zigbee2MqttCatalog.cpp
+    src/Zigbee2MqttExposes.cpp
+    src/Zigbee2MqttPayload.cpp
+    src/Zigbee2MqttDecode.cpp
 )
 
 add_library(SmartHome::Drivers ALIAS smart_home_drivers)

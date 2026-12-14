@@ -1,193 +1,25 @@
 #include "drivers/Zigbee2Mqtt.h"
 
+#include "Zigbee2MqttDecode.h"
+#include "Zigbee2MqttIdentity.h"
+#include "Zigbee2MqttJson.h"
+#include "Zigbee2MqttPayload.h"
 #include "drivers/CapabilityCatalog.h"
 #include "drivers/UniversalDeviceDriver.h"
+#include "drivers/Zigbee2MqttCatalog.h"
 #include "mqtt/interfaces/IMqttClient.h"
 
-#include <json-c/json.h>
-
-#include <algorithm>
-#include <array>
 #include <chrono>
-#include <cmath>
-#include <limits>
 #include <memory>
-#include <optional>
+#include <set>
 #include <stdexcept>
-#include <string_view>
+#include <utility>
 
 namespace smart_home {
 namespace {
 
-constexpr int zigbee_brightness_max = 254;
-
 std::string stateTopic(const std::string &physical_id) {
     return "zigbee2mqtt/" + physical_id;
-}
-
-std::string commandPayload(const std::string &id, const Value &value) {
-    if (id == "on_off")
-        return std::get<bool>(value) ? R"({"state":"ON"})"
-                                     : R"({"state":"OFF"})";
-    if (id == "brightness") {
-        const auto level =
-            (std::get<int>(value) * zigbee_brightness_max + 50) / 100;
-        return R"({"brightness":)" + std::to_string(level) + "}";
-    }
-    if (id == "color") {
-        const auto color = std::get<Color>(value);
-        return R"({"color":{"r":)" + std::to_string(color.red) + R"(,"g":)" +
-               std::to_string(color.green) + R"(,"b":)" +
-               std::to_string(color.blue) + "}}";
-    }
-    throw std::logic_error("No Zigbee2MQTT encoding for capability: " + id);
-}
-
-using Json = std::unique_ptr<json_object, decltype(&json_object_put)>;
-
-Json parse(const std::vector<std::uint8_t> &payload) {
-    Json root(nullptr, json_object_put);
-    if (payload.empty() || payload.size() > std::numeric_limits<int>::max())
-        return root;
-    const std::unique_ptr<json_tokener, decltype(&json_tokener_free)> parser(
-        json_tokener_new(), json_tokener_free);
-    if (!parser)
-        throw std::bad_alloc();
-    json_tokener_set_flags(parser.get(),
-                           JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
-    root.reset(json_tokener_parse_ex(
-        parser.get(), reinterpret_cast<const char *>(payload.data()),
-        static_cast<int>(payload.size())));
-    if (json_tokener_get_error(parser.get()) != json_tokener_success ||
-        json_tokener_get_parse_end(parser.get()) != payload.size() ||
-        !json_object_is_type(root.get(), json_type_object))
-        root.reset();
-    return root;
-}
-
-json_object *field(json_object *object, const char *key) {
-    json_object *result = nullptr;
-    json_object_object_get_ex(object, key, &result);
-    return result;
-}
-
-std::string_view text(json_object *value) {
-    if (!json_object_is_type(value, json_type_string))
-        return {};
-    return {json_object_get_string(value),
-            static_cast<std::size_t>(json_object_get_string_len(value))};
-}
-
-std::optional<double> number(json_object *value) {
-    if (!json_object_is_type(value, json_type_double) &&
-        !json_object_is_type(value, json_type_int))
-        return std::nullopt;
-    const auto parsed = json_object_get_double(value);
-    if (!std::isfinite(parsed))
-        return std::nullopt;
-    return parsed;
-}
-
-std::optional<int> integer(json_object *value, int maximum) {
-    if (!json_object_is_type(value, json_type_int))
-        return std::nullopt;
-    const auto number = json_object_get_int64(value);
-    if (number < 0 || number > maximum)
-        return std::nullopt;
-    return static_cast<int>(number);
-}
-
-std::uint8_t channel(double value) {
-    return static_cast<std::uint8_t>(
-        std::lround(255 * std::clamp(value, 0.0, 1.0)));
-}
-
-Color fromChromaticity(double x, double y) {
-    const double z = 1.0 - x - y;
-    // CIE XYZ to linear sRGB. Normalizing retains chromaticity at full
-    // brightness.
-    const auto red = 3.2406 * x - 1.5372 * y - 0.4986 * z;
-    const auto green = -0.9689 * x + 1.8758 * y + 0.0415 * z;
-    const auto blue = 0.0557 * x - 0.2040 * y + 1.0570 * z;
-    const auto scale = std::max({red, green, blue});
-    const auto srgb = [scale](double linear) {
-        const auto level = std::max(linear / scale, 0.0);
-        return channel(level <= 0.0031308
-                           ? 12.92 * level
-                           : 1.055 * std::pow(level, 1.0 / 2.4) - 0.055);
-    };
-    return {srgb(red), srgb(green), srgb(blue)};
-}
-
-Color fromHueSaturation(double hue, double saturation) {
-    const auto sector = std::fmod(hue, 360.0) / 60.0;
-    const auto chroma = saturation / 100.0;
-    const auto secondary =
-        chroma * (1.0 - std::abs(std::fmod(sector, 2.0) - 1.0));
-    const auto floor = 1.0 - chroma;
-    const std::array<std::array<double, 3>, 6> components{
-        {{chroma, secondary, 0.0},
-         {secondary, chroma, 0.0},
-         {0.0, chroma, secondary},
-         {0.0, secondary, chroma},
-         {secondary, 0.0, chroma},
-         {chroma, 0.0, secondary}}};
-    const auto &rgb = components[static_cast<std::size_t>(sector)];
-    return {channel(rgb[0] + floor), channel(rgb[1] + floor),
-            channel(rgb[2] + floor)};
-}
-
-std::optional<Value> decodeColor(json_object *value, std::string_view mode) {
-    if (!json_object_is_type(value, json_type_object))
-        return std::nullopt;
-    const auto r = integer(field(value, "r"), 255);
-    const auto g = integer(field(value, "g"), 255);
-    const auto b = integer(field(value, "b"), 255);
-    if (r && g && b)
-        return Color{static_cast<std::uint8_t>(*r),
-                     static_cast<std::uint8_t>(*g),
-                     static_cast<std::uint8_t>(*b)};
-    const auto x = number(field(value, "x"));
-    const auto y = number(field(value, "y"));
-    if (mode != "hs" && x && y && *x >= 0 && *y > 0 && *x + *y <= 1)
-        return fromChromaticity(*x, *y);
-    const auto hue = number(field(value, "hue"));
-    const auto saturation = number(field(value, "saturation"));
-    if (mode != "xy" && hue && saturation && *hue >= 0 && *hue <= 360 &&
-        *saturation >= 0 && *saturation <= 100)
-        return fromHueSaturation(*hue, *saturation);
-    return std::nullopt;
-}
-
-std::optional<Value> decode(const std::string &id, json_object *root) {
-    if (id == "on_off") {
-        const auto state = text(field(root, "state"));
-        if (state == "ON" || state == "OFF")
-            return state == "ON";
-    } else if (id == "brightness") {
-        if (const auto level = integer(field(root, "brightness"), 255))
-            return (std::min(*level, zigbee_brightness_max) * 100 +
-                    zigbee_brightness_max / 2) /
-                   zigbee_brightness_max;
-    } else if (id == "color") {
-        return decodeColor(field(root, "color"),
-                           text(field(root, "color_mode")));
-    } else if (id == "presence") {
-        auto *value = field(root, "occupancy");
-        if (json_object_is_type(value, json_type_boolean))
-            return json_object_get_boolean(value) != 0;
-    } else if (id == "contact") {
-        auto *value = field(root, "contact");
-        if (json_object_is_type(value, json_type_boolean))
-            return !json_object_get_boolean(value);
-    } else if (id == "battery") {
-        if (const auto level = number(field(root, "battery"));
-            level && *level >= 0 && *level <= 100)
-            return static_cast<int>(std::lround(*level));
-    } else if (const auto measure = number(field(root, id.c_str()))) {
-        return *measure;
-    }
-    return std::nullopt;
 }
 
 } // namespace
@@ -195,49 +27,273 @@ std::optional<Value> decode(const std::string &id, json_object *root) {
 Zigbee2Mqtt::Zigbee2Mqtt(mqtt::IMqttClient &client) noexcept
     : client_(client) {}
 
+Zigbee2Mqtt::Zigbee2Mqtt(mqtt::IMqttClient &client,
+                         const Zigbee2MqttCatalog &catalog) noexcept
+    : client_(client), catalog_(&catalog) {}
+
+Zigbee2Mqtt::Zigbee2Mqtt(mqtt::IMqttClient &client,
+                         const Zigbee2MqttCatalog &catalog,
+                         ConnectionFor connection_for)
+    : client_(client), catalog_(&catalog),
+      connection_for_(std::move(connection_for)) {
+    if (!connection_for_)
+        throw std::invalid_argument("Missing Zigbee2MQTT connection check");
+}
+
 DeviceCreator Zigbee2Mqtt::creator() {
     return [this](const DeviceRecord &record) {
         if (record.driver_id != "zigbee")
             throw std::invalid_argument(
                 "Zigbee creator requires the zigbee protocol");
         const auto &id = record.physical_id;
-        if (id.empty() || id.find_first_of("+#") != std::string::npos ||
-            id.find('\0') != std::string::npos || id == "bridge" ||
-            id.compare(0, 7, "bridge/") == 0 || id.front() == '/' ||
-            id.back() == '/')
+        if (!zigbee2mqtt::isManualKey(id))
             throw std::invalid_argument("Invalid Zigbee2MQTT device topic");
         return std::make_unique<UniversalDeviceDriver>(
-            record, [this, topic = stateTopic(id) + "/set"](
+            record, [this, key = id, local_id = record.local_id](
                         const std::string &capability_id, const Value &value) {
-                publish(topic, capability_id, value);
+                send(local_id, key, capability_id, &value);
             });
     };
 }
 
-void Zigbee2Mqtt::publish(const std::string &topic,
-                          const std::string &capability_id,
-                          const Value &value) {
-    pending_.remove_if([&](mqtt::MqttDeliveryToken token) {
-        return client_
-                   .waitForOperation(token, std::chrono::milliseconds::zero())
-                   .status != mqtt::MqttOperationStatus::Pending;
-    });
-    const auto payload = commandPayload(capability_id, value);
+const Zigbee2MqttCatalog &Zigbee2Mqtt::suspendRoutes() {
+    if (!catalog_)
+        throw std::invalid_argument("Zigbee2MQTT discovery requires a catalog");
+    routes_.emplace();
+    active_revision_.reset();
+    ++route_generation_;
+    return *catalog_;
+}
+
+void Zigbee2Mqtt::activateRoutes(std::map<std::string, DeviceId> routes) {
+    if (!routes_ || active_revision_ ||
+        catalog_->state() != Zigbee2MqttCatalog::State::Ready)
+        throw std::logic_error(
+            "Zigbee2MQTT routes are not awaiting activation");
+    if (routes.size() != catalog_->candidates().size())
+        throw std::invalid_argument("Incomplete Zigbee2MQTT routes");
+    std::set<DeviceId> ids;
+    for (const auto &candidate : catalog_->candidates()) {
+        const auto it = routes.find(candidate.physical_id);
+        if (it == routes.end() || !ids.insert(it->second).second)
+            throw std::invalid_argument("Inconsistent Zigbee2MQTT routes");
+    }
+    routes_->swap(routes);
+    active_revision_ = catalog_->revision_;
+}
+
+bool Zigbee2Mqtt::routesReady() const noexcept {
+    return catalog_ && catalog_->state() == Zigbee2MqttCatalog::State::Ready &&
+           (!routes_ || active_revision_ == catalog_->revision_);
+}
+
+std::optional<DeviceId>
+Zigbee2Mqtt::activeDeviceId(const std::string &physical_id) const {
+    if (routes_ && routesReady()) {
+        const auto it = routes_->find(physical_id);
+        if (it != routes_->end())
+            return it->second;
+    }
+    return std::nullopt;
+}
+
+bool Zigbee2Mqtt::canWrite(const IDeviceDriver &driver,
+                           const std::string &id) const {
+    const auto &descriptor = driver.descriptor();
+    const auto *entry = CapabilityCatalog::find(id);
+    if (!entry || !entry->writable() || !descriptor.findCapability(id))
+        return false;
+    if (!catalog_)
+        return true;
+    const auto &key = descriptor.getPhysicalId();
+    const auto *route = catalog_->find(key);
+    if (!route || (routes_ && activeDeviceId(key) != descriptor.getLocalId()))
+        return false;
+    const auto binding = route->capabilities.find(id);
+    return binding != route->capabilities.end() && binding->second.writable &&
+           (!connection_for_ || connection_for_(*route) != 0);
+}
+
+void Zigbee2Mqtt::requestState(const IDeviceDriver &driver,
+                               const std::string &capability_id) {
+    const auto &descriptor = driver.descriptor();
+    if (!descriptor.findCapability(capability_id))
+        throw std::invalid_argument("Unregistered Zigbee2MQTT capability");
+    send(descriptor.getLocalId(), descriptor.getPhysicalId(), capability_id,
+         nullptr);
+}
+
+void Zigbee2Mqtt::send(DeviceId local_id, const std::string &physical_id,
+                       const std::string &capability_id, const Value *value) {
+    std::string topic;
+    std::string payload;
+    mqtt::MqttConnectionId connection = 0;
+    if (catalog_) {
+        const auto *route = catalog_->find(physical_id);
+        if (!route || (routes_ && activeDeviceId(physical_id) != local_id))
+            throw std::runtime_error("Zigbee2MQTT device route unavailable");
+        const auto it = route->capabilities.find(capability_id);
+        if (it == route->capabilities.end())
+            throw std::runtime_error(
+                "Zigbee2MQTT capability route unavailable");
+        const auto &binding = it->second;
+        if (!(value ? binding.writable : binding.requestable))
+            throw std::invalid_argument("Zigbee2MQTT operation not permitted");
+        if (connection_for_ && !(connection = connection_for_(*route)))
+            throw std::runtime_error("Zigbee2MQTT device unavailable");
+        const auto topics =
+            catalog_->topics().deviceTopics(route->friendly_name);
+        topic = value ? topics.set : topics.get;
+        payload = value
+                      ? zigbee2mqtt::setPayload(capability_id, *value, &binding)
+                      : zigbee2mqtt::getPayload(binding);
+    } else {
+        if (!value)
+            throw std::invalid_argument(
+                "Zigbee2MQTT state request requires a catalog");
+        // Ручные клиенты до появления pollCompletions() освобождали слоты
+        // при следующей отправке. В режиме каталога результаты забирает
+        // приложение.
+        pollCompletions();
+        topic = stateTopic(physical_id) + "/set";
+        payload = zigbee2mqtt::setPayload(capability_id, *value, nullptr);
+    }
+
     const std::vector<std::uint8_t> bytes(payload.begin(), payload.end());
-    auto &token = pending_.emplace_back();
+    // Память под запись о токене выделяем до передачи запроса MQTT.
+    pending_.push_back({{{},
+                         local_id,
+                         capability_id,
+                         value ? Zigbee2MqttOperation::Set
+                               : Zigbee2MqttOperation::RequestState,
+                         mqtt::MqttOperationStatus::Pending},
+                        std::chrono::steady_clock::now()});
     try {
-        token = client_.publish(topic, bytes, mqtt::MqttQoS::AtLeastOnce);
+        pending_.back().token =
+            connection
+                ? client_.publishInConnection(connection, topic, bytes,
+                                              mqtt::MqttQoS::AtLeastOnce, false)
+                : client_.publish(topic, bytes, mqtt::MqttQoS::AtLeastOnce,
+                                  false);
     } catch (...) {
         pending_.pop_back();
         throw;
     }
 }
 
+std::optional<std::chrono::steady_clock::time_point>
+Zigbee2Mqtt::oldestPending() const noexcept {
+    if (pending_.empty())
+        return std::nullopt;
+    return pending_.front().submitted;
+}
+
+std::vector<Zigbee2MqttCompletion> Zigbee2Mqtt::pollCompletions() {
+    using Status = mqtt::MqttOperationStatus;
+    // После чтения результата клиент забывает токен. При исключении на
+    // следующем токене уже прочитанные статусы сохраняются до повтора.
+    std::size_t count = 0;
+    for (auto &item : pending_) {
+        if (item.status == Status::Pending)
+            item.status = client_
+                              .waitForOperation(
+                                  item.token, std::chrono::milliseconds::zero())
+                              .status;
+        if (item.status != Status::Pending)
+            ++count;
+    }
+    if (!count)
+        return {};
+    std::vector<Zigbee2MqttCompletion> completed;
+    completed.reserve(count);
+    auto next = pending_.begin();
+    for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+        if (it->status != Status::Pending) {
+            completed.push_back(std::move(*it));
+        } else {
+            if (it != next)
+                *next = std::move(*it);
+            ++next;
+        }
+    }
+    pending_.erase(next, pending_.end());
+    return completed;
+}
+
+std::vector<Zigbee2MqttUpdate>
+Zigbee2Mqtt::decodeTelemetry(const mqtt::MqttMessage &message) const {
+    if (!routesReady())
+        return {};
+    const auto routes = catalog_->by_topic_.find(message.topic);
+    if (routes == catalog_->by_topic_.end())
+        return {};
+    const auto root = zigbee2mqtt::parseJson(message.payload, json_type_object,
+                                             catalog_->max_state_bytes_,
+                                             catalog_->max_depth_);
+    if (!root)
+        return {};
+
+    std::vector<Zigbee2MqttUpdate> updates;
+    for (const auto index : routes->second.channels) {
+        const auto &channel = catalog_->candidates_[index];
+        for (const auto &[id, binding] : channel.capabilities) {
+            const auto *entry = CapabilityCatalog::find(id);
+            auto value = zigbee2mqtt::decode(id, root.get(), &binding);
+            if (!entry || !value || !entry->accepts(*value))
+                continue;
+            Zigbee2MqttUpdate update;
+            update.catalog_ = catalog_;
+            update.revision_ = catalog_->revision_;
+            update.route_generation_ = route_generation_;
+            update.physical_id_ = channel.physical_id;
+            update.capability_id_ = id;
+            update.value_ = std::move(*value);
+            update.retained_ = message.retain;
+            updates.push_back(std::move(update));
+        }
+    }
+    return updates;
+}
+
+bool Zigbee2Mqtt::applyUpdate(IDeviceDriver &driver,
+                              const Zigbee2MqttUpdate &update) const {
+    if (!routesReady() || update.catalog_ != catalog_ ||
+        catalog_->revision_ != update.revision_ ||
+        route_generation_ != update.route_generation_ ||
+        (routes_ && activeDeviceId(update.physicalId()) !=
+                        driver.descriptor().getLocalId()) ||
+        driver.descriptor().getPhysicalId() != update.physicalId() ||
+        !driver.descriptor().findCapability(update.capabilityId()))
+        return false;
+
+    const auto *entry = CapabilityCatalog::find(update.capabilityId());
+    if (!entry)
+        return false;
+    auto &device = driver.device();
+    const auto source = device.propertySource(entry->key());
+    if (update.retained() && (source == PropertySource::Restored ||
+                              source == PropertySource::Current))
+        return false;
+    const auto next_source =
+        update.retained() ? PropertySource::Cached : PropertySource::Current;
+    // Даже совпавший с начальным значением живой отчёт меняет приоритет.
+    if (source != next_source || entry->read(device) != update.value())
+        entry->store(device, update.value(), next_source);
+    return true;
+}
+
 bool Zigbee2Mqtt::applyTelemetry(IDeviceDriver &driver,
                                  const mqtt::MqttMessage &message) const {
+    if (catalog_) {
+        bool accepted = false;
+        for (const auto &update : decodeTelemetry(message))
+            if (applyUpdate(driver, update))
+                accepted = true;
+        return accepted;
+    }
     if (message.topic != stateTopic(driver.descriptor().getPhysicalId()))
         return false;
-    const auto root = parse(message.payload);
+    const auto root = zigbee2mqtt::parseManualTelemetryJson(message.payload);
     if (!root)
         return false;
     bool accepted = false;
@@ -246,7 +302,7 @@ bool Zigbee2Mqtt::applyTelemetry(IDeviceDriver &driver,
         const auto *entry = CapabilityCatalog::find(id);
         if (!entry)
             continue;
-        if (const auto value = decode(id, root.get());
+        if (const auto value = zigbee2mqtt::decode(id, root.get(), nullptr);
             value && entry->accepts(*value)) {
             entry->store(driver.device(), *value);
             accepted = true;

@@ -18,15 +18,15 @@ import tempfile
 import time
 import unittest
 
-EXE, SUITE = sys.argv[1:3]
-sys.argv[1:] = []
+EXE = sys.argv[1]
 
 
 def environment():
     return {k: v for k, v in os.environ.items()
             if not k.startswith(('SMART_HOME_ONTOLOGY_', 'SMART_HOME_RUNTIME_', 'SMART_HOME_LOG_',
                                  'SMART_HOME_VOICE_', 'SMART_HOME_OWW_', 'SMART_HOME_STT_',
-                                 'SMART_HOME_NLU_', 'SMART_HOME_TTS_'))}
+                                 'SMART_HOME_NLU_', 'SMART_HOME_TTS_', 'SMART_HOME_ZIGBEE_',
+                                 'SMART_HOME_MQTT_'))}
 
 
 class Control:
@@ -64,12 +64,12 @@ class Control:
 
 
 class App:
-    def __init__(self, case, capacity=4, ready=True):
+    def __init__(self, case, capacity=4, ready=True, extra=()):
         env = environment()
         env['SMART_HOME_RUNTIME_TEST_CONTROL'] = str(case.control.path)
         self.process = subprocess.Popen(
             [EXE, '--runtime-state-dir', str(case.state), '--runtime-ram-dir', str(case.ram),
-             '--runtime-snapshot-capacity', str(capacity), '--log-level=off', '--log-file='],
+             '--runtime-snapshot-capacity', str(capacity), '--log-level=off', '--log-file=', *extra],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         case.addCleanup(self.kill)
         os.set_blocking(self.process.stdout.fileno(), False)
@@ -575,5 +575,7 @@ class Failures(RuntimeCase):
 
 
 if __name__ == '__main__':
+    SUITE = sys.argv[2]
+    sys.argv[1:] = []
     suites = {'console': Console, 'persistence': Persistence, 'events': Events, 'failures': Failures}
     unittest.main(defaultTest=suites[SUITE].__name__, verbosity=2)

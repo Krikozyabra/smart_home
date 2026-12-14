@@ -246,10 +246,11 @@ std::string describeDeviceResult(std::string_view name,
         value = &operation.arguments.front();
     }
     static constexpr Pronunciation abilities[] = {
-        {"on_off", "питание"},     {"brightness", "яркость"},
-        {"color", "цвет"},         {"temperature", "температура"},
-        {"humidity", "влажность"}, {"contact", "контакт"},
-        {"battery", "заряд"},      {"power", "мощность"}};
+        {"on_off", "питание"},       {"brightness", "яркость"},
+        {"color", "цвет"},           {"temperature", "температура"},
+        {"humidity", "влажность"},   {"contact", "контакт"},
+        {"presence", "присутствие"}, {"battery", "заряд"},
+        {"power", "мощность"}};
     std::string text(name);
     for (const auto &entry : abilities)
         if (entry.text == ability) {

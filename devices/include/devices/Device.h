@@ -16,6 +16,14 @@
 
 namespace smart_home {
 
+/// @brief Источник последнего значения свойства в RAM.
+enum class PropertySource {
+    Initial,  ///< Начальное значение из каталога возможностей.
+    Restored, ///< Загружено из снимка приложения.
+    Cached,   ///< Получено из кэша внешней системы.
+    Current   ///< Текущие показания или явная запись в устройство.
+};
+
 /**
  * @brief Хранит локальный идентификатор, имя и свойства устройства в памяти.
  * @details Устройство владеет ключами и значениями свойств. Вызывающий код
@@ -52,9 +60,15 @@ class Device final {
      * @brief Добавляет свойство или заменяет его значение и тип.
      * @param key Ключ, копируемый при вставке.
      * @param value Новое значение. Границы меток проверяет метод set().
+     * @param source Источник присваивания, в том числе при повторе значения.
      * @throws std::invalid_argument Если ключ пустой.
      */
-    void setProperty(const std::string &key, Value value);
+    void setProperty(const std::string &key, Value value,
+                     PropertySource source = PropertySource::Current);
+
+    /// @brief Возвращает источник свойства или std::nullopt для отсутствующего.
+    /// @throws std::invalid_argument Если ключ пустой.
+    std::optional<PropertySource> propertySource(const std::string &key) const;
 
     /**
      * @brief Возвращает копию значения или std::nullopt при отсутствии ключа.
@@ -86,14 +100,17 @@ class Device final {
      * @brief Записывает значение свойства после проверки границ метки.
      * @param tag Типизированная метка свойства.
      * @param value Новое значение.
+     * @param source Источник значения. По умолчанию это текущая запись.
      * @throws std::invalid_argument Если ключ пустой или значение вне границ.
-     * @details При ошибке проверки словарь сохраняет прежнее состояние.
+     * @details При ошибке проверки значение и его источник сохраняются.
      */
-    template <typename T> void set(const PropertyTag<T> &tag, const T &value) {
+    template <typename T>
+    void set(const PropertyTag<T> &tag, const T &value,
+             PropertySource source = PropertySource::Current) {
         if (!tag.validate(value))
             throw std::invalid_argument("Property '" + std::string(tag.key) +
                                         "' is out of range");
-        setProperty(tag.key, Value{value});
+        setProperty(tag.key, Value{value}, source);
     }
 
     /**
@@ -141,6 +158,7 @@ class Device final {
     DeviceId id_;
     std::string name_;
     std::unordered_map<std::string, Value> properties_;
+    std::unordered_map<std::string, PropertySource> sources_;
 };
 
 } // namespace smart_home

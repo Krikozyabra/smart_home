@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace smart_home::runtime {
 namespace {
@@ -23,6 +24,22 @@ constexpr Option runtime_options[] = {
     {"runtime-state-dir", "SMART_HOME_RUNTIME_STATE_DIR"},
     {"runtime-ram-dir", "SMART_HOME_RUNTIME_RAM_DIR"},
     {"runtime-snapshot-capacity", "SMART_HOME_RUNTIME_SNAPSHOT_CAPACITY"}};
+constexpr Option zigbee_options[] = {
+    {"zigbee-enabled", "SMART_HOME_ZIGBEE_ENABLED"},
+    {"zigbee-base-topic", "SMART_HOME_ZIGBEE_BASE_TOPIC"},
+    {"zigbee-messages-per-tick", "SMART_HOME_ZIGBEE_MESSAGES_PER_TICK"},
+    {"zigbee-max-catalog-bytes", "SMART_HOME_ZIGBEE_MAX_CATALOG_BYTES"},
+    {"zigbee-max-state-bytes", "SMART_HOME_ZIGBEE_MAX_STATE_BYTES"},
+    {"zigbee-max-json-depth", "SMART_HOME_ZIGBEE_MAX_JSON_DEPTH"},
+    {"mqtt-host", "SMART_HOME_MQTT_HOST"},
+    {"mqtt-port", "SMART_HOME_MQTT_PORT"},
+    {"mqtt-client-id", "SMART_HOME_MQTT_CLIENT_ID"},
+    {"mqtt-ca-file", "SMART_HOME_MQTT_CA_FILE"},
+    {"mqtt-cert-file", "SMART_HOME_MQTT_CERT_FILE"},
+    {"mqtt-key-file", "SMART_HOME_MQTT_KEY_FILE"},
+    {"mqtt-timeout-ms", "SMART_HOME_MQTT_TIMEOUT_MS"},
+    {"mqtt-queue-count", "SMART_HOME_MQTT_QUEUE_COUNT"},
+    {"mqtt-queue-bytes", "SMART_HOME_MQTT_QUEUE_BYTES"}};
 constexpr Option voice_options[] = {
     {"oww-model", "SMART_HOME_OWW_MODEL"},
     {"oww-melspec", "SMART_HOME_OWW_MELSPEC"},
@@ -64,6 +81,64 @@ template <typename T> T number(const std::string &value, const char *key) {
     if (parsed.ec != std::errc{} || parsed.ptr != end)
         throw std::invalid_argument(std::string("Invalid number for ") + key);
     return result;
+}
+
+std::optional<ZigbeeSettings>
+zigbeeSettings(const Options &options,
+               const std::vector<std::string> &bindings) {
+    const auto enabled = options.find("zigbee-enabled");
+    if (enabled == options.end() || enabled->second == "0")
+        return std::nullopt;
+    if (enabled->second != "1")
+        throw std::invalid_argument("Expected 0 or 1 for zigbee-enabled.");
+    ZigbeeSettings config;
+    auto &bridge = config.bridge;
+    auto &mqtt = config.mqtt;
+    const auto set = [&](const char *key, auto &field) {
+        if (const auto it = options.find(key); it != options.end()) {
+            using T = std::decay_t<decltype(field)>;
+            if constexpr (std::is_same_v<T, std::string>)
+                field = it->second;
+            else
+                field = number<T>(it->second, key);
+        }
+    };
+    set("zigbee-base-topic", bridge.base_topic);
+    set("zigbee-messages-per-tick", bridge.messages_per_tick);
+    set("zigbee-max-catalog-bytes", bridge.max_catalog_bytes);
+    set("zigbee-max-state-bytes", bridge.max_state_bytes);
+    set("zigbee-max-json-depth", bridge.max_json_depth);
+    for (const auto &binding : bindings) {
+        const auto equal = binding.rfind('=');
+        if (equal == binding.npos ||
+            !bridge.legacy_bindings
+                 .emplace(binding.substr(0, equal), binding.substr(equal + 1))
+                 .second)
+            throw std::invalid_argument("Invalid or duplicate Zigbee binding.");
+    }
+    set("mqtt-host", mqtt.host);
+    set("mqtt-port", mqtt.port);
+    set("mqtt-client-id", mqtt.clientId);
+    set("mqtt-queue-count", mqtt.receiveQueueCapacity);
+    set("mqtt-queue-bytes", mqtt.receiveQueueBytes);
+    if (const auto timeout = options.find("mqtt-timeout-ms");
+        timeout != options.end())
+        mqtt.connectTimeout = std::chrono::milliseconds(
+            number<int>(timeout->second, "mqtt-timeout-ms"));
+    if (const auto *name = std::getenv("SMART_HOME_MQTT_USERNAME"))
+        mqtt.username = name;
+    if (const auto *password = std::getenv("SMART_HOME_MQTT_PASSWORD"))
+        mqtt.password = password;
+    if (options.count("mqtt-ca-file") || options.count("mqtt-cert-file") ||
+        options.count("mqtt-key-file")) {
+        auto &tls = mqtt.tls.emplace();
+        set("mqtt-ca-file", tls.caFile);
+        set("mqtt-cert-file", tls.clientCertFile);
+        set("mqtt-key-file", tls.clientKeyFile);
+    }
+    mqtt.validate();
+    validateConfig(bridge, mqtt);
+    return config;
 }
 
 #ifdef SMART_HOME_HAS_VOICE
@@ -186,8 +261,10 @@ VoiceSettings voiceSettings(const Options &options) {
 
 RuntimeConfig parseRuntimeConfig(int argc, const char *const argv[],
                                  std::vector<const char *> &logging_arguments) {
-    Options runtime, voice;
+    Options runtime, voice, zigbee;
+    std::vector<std::string> bindings;
     readEnvironment(runtime, runtime_options, false);
+    readEnvironment(zigbee, zigbee_options, false);
     readEnvironment(voice, voice_options, true);
     if (const auto *path = std::getenv("SMART_HOME_VOICE_CONFIG");
         path && *path)
@@ -216,8 +293,12 @@ RuntimeConfig parseRuntimeConfig(int argc, const char *const argv[],
         }
         const auto key = flag.substr(2);
         const bool runtime_flag = known(runtime_options, key);
-        if (!runtime_flag && !known(voice_options, key) &&
+        const bool zigbee_flag =
+            known(zigbee_options, key) || key == "zigbee-binding";
+        if (!runtime_flag && !zigbee_flag && !known(voice_options, key) &&
             key != "voice-config") {
+            if (key.rfind("zigbee-", 0) == 0 || key.rfind("mqtt-", 0) == 0)
+                throw std::invalid_argument("Unknown Zigbee or MQTT option.");
             if (key.rfind("runtime-", 0) == 0)
                 throw std::invalid_argument("Unknown runtime option: " +
                                             std::string(flag));
@@ -229,8 +310,14 @@ RuntimeConfig parseRuntimeConfig(int argc, const char *const argv[],
              std::string_view(argv[i + 1]).rfind("--", 0) == 0))
             throw std::invalid_argument("Missing value for " +
                                         std::string(flag));
-        (runtime_flag ? runtime : voice)[std::string(key)] =
+        const auto value =
             equal == argument.npos ? argv[++i] : argument.substr(equal + 1);
+        if (key == "zigbee-binding")
+            bindings.emplace_back(value);
+        else
+            (runtime_flag  ? runtime
+             : zigbee_flag ? zigbee
+                           : voice)[std::string(key)] = value;
     }
 
     RuntimeConfig config;
@@ -243,6 +330,7 @@ RuntimeConfig parseRuntimeConfig(int argc, const char *const argv[],
             number<std::size_t>(runtime.at("runtime-snapshot-capacity"),
                                 "runtime-snapshot-capacity");
     persistence::validateConfig(config.persistence);
+    config.zigbee = zigbeeSettings(zigbee, bindings);
     if (!voice.empty()) {
         const auto path = voice.find("voice-config");
         if (path != voice.end() && path->second.empty())

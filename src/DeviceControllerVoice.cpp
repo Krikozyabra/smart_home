@@ -103,6 +103,11 @@ std::string DeviceController::executePlan(
                std::to_string(report.devices_processed) + ".");
         if (!report.errors.empty())
             append("Ошибок " + std::to_string(report.errors.size()) + ".");
+        if (std::any_of(report.errors.begin(), report.errors.end(),
+                        [](const DiscoveryError &error) {
+                            return error.state == DiscoveryState::Scan;
+                        }))
+            append("Не удалось опросить источник устройств.");
     };
     const auto status = runBatch(effects, output, [&](Batch &batch) {
         auto operate = [&](DeviceId id, const std::string &op,
@@ -115,7 +120,10 @@ std::string DeviceController::executePlan(
                 const cli::DeviceOperation operation{
                     descriptor.getId(), descriptor.getType(), args};
                 const auto result = dispatch(batch, id, operation);
-                append(describeDeviceResult(name, operation, result));
+                if (result.accepted_for_mqtt)
+                    append(name + ". Команда принята к отправке.");
+                else
+                    append(describeDeviceResult(name, operation, result.value));
             } catch (const std::exception &) {
                 append(name + ". Ошибка выполнения команды.");
                 logging::log(logging::Level::Warn, "Runtime",

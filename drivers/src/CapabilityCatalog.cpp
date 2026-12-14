@@ -107,7 +107,8 @@ CapabilityCatalog::Definition::read(const Device &device) const {
 }
 
 void CapabilityCatalog::Definition::store(Device &device,
-                                          const Value &value) const {
+                                          const Value &value,
+                                          PropertySource source) const {
     std::visit(
         [&](const auto &tag) {
             using T = typename std::decay_t<decltype(tag)>::Type;
@@ -115,7 +116,7 @@ void CapabilityCatalog::Definition::store(Device &device,
             if (!typed)
                 throw std::invalid_argument(
                     "Wrong value type for capability: " + descriptor.getId());
-            device.set(tag, *typed);
+            device.set(tag, *typed, source);
         },
         property);
 }

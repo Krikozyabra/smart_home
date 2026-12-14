@@ -42,6 +42,46 @@ void configuration() {
     setenv("SMART_HOME_TTS_SPEAKER", "", 1);
     const auto defaults = parse({});
     require(defaults.persistence.capacity == 4, "wrong default capacity");
+    require(!defaults.zigbee && !parse({"--mqtt-host=localhost"}).zigbee,
+            "MQTT must be explicitly enabled");
+    for (const auto *argument :
+         {"--zigbee-enabled=on", "--mqtt-port=65536",
+          "--zigbee-base-topic=a//b", "--mqtt-queue-count=0",
+          "--mqtt-queue-bytes=1000", "--mqtt-timeout-ms=0",
+          "--zigbee-max-json-depth=33", "--zigbee-messages-per-tick=0",
+          "--zigbee-binding=missing", "--mqtt-key-file=invalid",
+          "--mqtt-password=secret"})
+        expectException<std::invalid_argument>([&] {
+            parse({"--zigbee-enabled=1", "--mqtt-host=test", argument});
+        });
+    expectException<std::invalid_argument>(
+        [] { parse({"--zigbee-enabled=1"}); });
+    setenv("SMART_HOME_ZIGBEE_ENABLED", "1", 1);
+    setenv("SMART_HOME_MQTT_HOST", "local", 1);
+    setenv("SMART_HOME_MQTT_PORT", "invalid", 1);
+    setenv("SMART_HOME_MQTT_USERNAME", "user", 1);
+    setenv("SMART_HOME_MQTT_PASSWORD", "password", 1);
+    require(!parse({"--zigbee-enabled=0"}).zigbee, "explicit opt-out ignored");
+    const auto zigbee =
+        parse({"--mqtt-port", "1884", "--zigbee-base-topic=home/bridge",
+               "--zigbee-binding=old/lamp=0x0000000000000001",
+               "--zigbee-binding=relay=0x0000000000000002/ep/l2"})
+            .zigbee.value();
+    require(zigbee.mqtt.port == 1884 && zigbee.mqtt.host == "local" &&
+                zigbee.mqtt.username == "user" &&
+                zigbee.mqtt.password == "password" &&
+                zigbee.bridge.base_topic == "home/bridge" &&
+                zigbee.bridge.legacy_bindings.at("relay") ==
+                    "0x0000000000000002/ep/l2",
+            "wrong MQTT configuration or legacy key");
+    expectException<std::invalid_argument>([] {
+        parse({"--mqtt-port=1883", "--zigbee-binding=old=0x0000000000000001",
+               "--zigbee-binding=old=0x0000000000000002"});
+    });
+    for (const auto *key : {"SMART_HOME_ZIGBEE_ENABLED", "SMART_HOME_MQTT_HOST",
+                            "SMART_HOME_MQTT_PORT", "SMART_HOME_MQTT_USERNAME",
+                            "SMART_HOME_MQTT_PASSWORD"})
+        unsetenv(key);
     expectException<std::invalid_argument>([] { parse({"--voice-config="}); });
     setenv("SMART_HOME_RUNTIME_STATE_DIR", "", 1);
     expectException<std::invalid_argument>([] { parse({}); });

@@ -1,7 +1,7 @@
 #include "ontology/LadybugOntologyStorage.h"
 #include "SnapshotFiles.h"
 #include "logging/Logging.h"
-#include <lbug.hpp>
+#include "LadybugConfig.h"
 #include <algorithm>
 #include <exception>
 #include <map>
@@ -172,12 +172,9 @@ public:
 
 private:
     lbug::main::SystemConfig engineConfig() const {
-        lbug::main::SystemConfig settings;
+        auto settings = detail::ladybugConfig();
         settings.bufferPoolSize = config.max_buffer_pool_bytes;
         settings.maxNumThreads = config.max_threads;
-        settings.autoCheckpoint = false;
-        settings.forceCheckpointOnClose = true;
-        settings.throwOnWalReplayFailure = true;
         return settings;
     }
     void openEngine(const fs::path& path) {

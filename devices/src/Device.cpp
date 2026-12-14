@@ -25,9 +25,26 @@ void Device::setName(std::string name) {
     name_ = std::move(name);
 }
 
-void Device::setProperty(const std::string &key, Value value) {
+void Device::setProperty(const std::string &key, Value value,
+                         PropertySource source) {
     requirePropertyKey(key);
-    properties_.insert_or_assign(key, std::move(value));
+    auto [it, inserted] = sources_.try_emplace(key, source);
+    try {
+        properties_.insert_or_assign(key, std::move(value));
+    } catch (...) {
+        if (inserted)
+            sources_.erase(it);
+        throw;
+    }
+    it->second = source;
+}
+
+std::optional<PropertySource> Device::propertySource(const std::string &key) const {
+    requirePropertyKey(key);
+    const auto it = sources_.find(key);
+    if (it == sources_.end())
+        return std::nullopt;
+    return it->second;
 }
 
 std::optional<Value> Device::getProperty(const std::string &key) const {
@@ -42,6 +59,7 @@ bool Device::hasProperty(const std::string &key) const {
 
 bool Device::removeProperty(const std::string &key) {
     requirePropertyKey(key);
+    sources_.erase(key);
     return properties_.erase(key) != 0;
 }
 

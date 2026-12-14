@@ -6,15 +6,13 @@
 #pragma once
 
 #include "descriptors/CapabilityDescriptor.h"
-#include "devices/PropertyTag.h"
+#include "devices/Device.h"
 
 #include <optional>
 #include <string_view>
 #include <variant>
 
 namespace smart_home {
-
-class Device;
 
 /**
  * @brief Каталог стандартных возможностей устройств.
@@ -51,10 +49,11 @@ class CapabilityCatalog {
         /// @brief Возвращает копию свойства ожидаемого типа, если оно есть.
         std::optional<Value> read(const Device &device) const;
         /**
-         * @brief Записывает свойство через его метку.
+         * @brief Записывает свойство и его источник через метку.
          * @throws std::invalid_argument При неверном типе или диапазоне.
          */
-        void store(Device &device, const Value &value) const;
+        void store(Device &device, const Value &value,
+                   PropertySource source = PropertySource::Current) const;
     };
 
     /**

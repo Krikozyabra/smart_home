@@ -71,7 +71,7 @@ void UniversalDeviceDriver::addCapability(const std::string &capability_id,
         actions_.emplace(capability_id, std::move(handler));
     try {
         if (initialize)
-            entry->store(device(), entry->initial_value);
+            entry->store(device(), entry->initial_value, PropertySource::Initial);
     } catch (...) {
         actions_.erase(capability_id);
         throw;

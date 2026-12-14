@@ -2,6 +2,7 @@
 #include "ConsoleInput.h"
 #include "DeviceController.h"
 #include "RuntimeConfig.h"
+#include "ZigbeeRuntime.h"
 #include "cli/ActionCommand.h"
 #include "cli/CliProcessor.h"
 #include "cli/DeviceCommand.h"
@@ -10,6 +11,7 @@
 #include "cli/StreamCliSink.h"
 #include "events/Reactor.h"
 #include "logging/Logging.h"
+#include "mqtt/MosquittoClient.h"
 #include "platform/EventPipe.h"
 #include "platform/SignalHandler.h"
 #ifdef SMART_HOME_HAS_VOICE
@@ -35,7 +37,9 @@ class RuntimeApp {
               reactor_error_ = std::move(error);
               reactor_.stop();
           }),
-          store_(config.persistence), devices_(store_, bus_),
+          store_(config.persistence),
+          zigbee_(mqtt_, config.zigbee, store_.inventory().getAll()),
+          devices_(store_, bus_, &zigbee_.adapter(), config.zigbee.has_value()),
           console_(STDIN_FILENO), output_(std::cout, std::cerr) {
         registerCommands();
         stop_ = bus_.subscribe<StopRequestedEvent>([this](const auto &) {
@@ -60,6 +64,16 @@ class RuntimeApp {
             voice_->start();
         }
 #endif
+        if (config.zigbee) {
+            zigbee_.start();
+            zigbee_timer_ =
+                reactor_.addTimer(std::chrono::milliseconds(25), true, [this] {
+                    if (!exiting_ && !signals_.isStopRequested()) {
+                        zigbee_.tick(devices_, output_);
+                        std::cout.flush();
+                    }
+                });
+        }
     }
 
     int run() {
@@ -67,14 +81,17 @@ class RuntimeApp {
         std::cout << "Runtime ready. Type help.\n" << std::flush;
         reactor_.run();
         checkReactor();
+        exiting_ = true;
+        reactor_.removeHandler(STDIN_FILENO);
+        command_.cancel();
 #ifdef SMART_HOME_HAS_VOICE
         voice_.reset(); // Joins both workers and cancels delivery of queued
                         // turns.
         stack_.reset();
 #endif
-        reactor_.removeHandler(STDIN_FILENO);
+        zigbee_timer_.cancel();
+        zigbee_.stop(output_);
         reactor_.removeHandler(signals_.eventFd());
-        command_.cancel();
         stop_.cancel();
         std::cout << "Stopping; final save pending.\n" << std::flush;
         bool final_queued = false;
@@ -219,7 +236,10 @@ class RuntimeApp {
     std::exception_ptr reactor_error_;
     events::Reactor reactor_;
     RuntimeStore store_;
+    mqtt::MosquittoClient mqtt_;
+    ZigbeeRuntime zigbee_;
     DeviceController devices_;
+    events::TimerHandle zigbee_timer_;
     ConsoleInput console_;
     cli::StreamCliSink output_;
     cli::CliProcessor commands_;

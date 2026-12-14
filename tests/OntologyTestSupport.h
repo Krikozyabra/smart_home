@@ -2,7 +2,7 @@
 #include "TestUtil.h"
 #include "ontology/LadybugOntologyStorage.h"
 #include "Testing.h"
-#include <lbug.hpp>
+#include "LadybugConfig.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -43,11 +43,7 @@ inline void rawQuery(lbug::main::Connection& connection, const std::string& cyph
     require(result && result->isSuccess(), result ? result->getErrorMessage() : "No result");
 }
 template<class F> void rawDatabase(const fs::path& path, F operation) {
-    lbug::main::SystemConfig config;
-    config.bufferPoolSize = 64 * 1024 * 1024;
-    config.maxNumThreads = 2;
-    config.autoCheckpoint = false;
-    config.forceCheckpointOnClose = true;
+    auto config = detail::ladybugConfig();
     lbug::main::Database db(path.string(), config);
     lbug::main::Connection connection(&db);
     operation(connection);

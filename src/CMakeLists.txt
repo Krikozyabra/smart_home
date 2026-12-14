@@ -3,9 +3,9 @@ function(add_runtime_app app implementation persistence testing)
     set(src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
     add_library(${implementation} STATIC
         ${src}/RuntimeConfig.cpp ${src}/RuntimeStore.cpp
-        ${src}/DeviceController.cpp ${src}/RuntimeApp.cpp)
+        ${src}/DeviceController.cpp ${src}/ZigbeeRuntime.cpp ${src}/RuntimeApp.cpp)
     target_include_directories(${implementation} PUBLIC "${src}")
-    set(config_dependencies ${persistence})
+    set(config_dependencies ${persistence} SmartHome::Mqtt SmartHome::Drivers)
     if(TARGET SmartHome::Voice)
         target_sources(${implementation} PRIVATE
             ${src}/DeviceControllerVoice.cpp ${src}/RussianReplyFormatter.cpp

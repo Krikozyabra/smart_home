@@ -1,26 +1,46 @@
 #include "mqtt/MosquittoClient.h"
 #include "MosquittoApi.h"
 #include "MosquittoGlobal.h"
+#include "ConnectionState.h"
 #include "MessageQueue.h"
 #include "OperationTracker.h"
 #include "logging/Logging.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace smart_home::mqtt {
 namespace {
 using detail::OperationKind;
+using detail::SubscriptionState;
+using Failure = MqttConnectionFailure;
 using State = MqttConnectionState;
 using Status = MqttOperationStatus;
 
-void check(int rc, const char* message) {
-    if (rc != MOSQ_ERR_SUCCESS) throw MqttException(message, rc);
+void checkSetup(int rc, const char* message) {
+    if (rc != MOSQ_ERR_SUCCESS) throw MqttConnectionException(message, rc, Failure::Fatal);
+}
+Failure classifyTransportError(int rc) noexcept {
+    switch (rc) {
+    case MOSQ_ERR_NO_CONN:
+    case MOSQ_ERR_CONN_REFUSED:
+    case MOSQ_ERR_CONN_LOST:
+    case MOSQ_ERR_ERRNO:
+    case MOSQ_ERR_EAI:
+    case MOSQ_ERR_LOOKUP:
+    case MOSQ_ERR_KEEPALIVE:
+    case MOSQ_ERR_TIMEOUT:
+        return Failure::Temporary;
+    default:
+        return Failure::Fatal;
+    }
 }
 void validQoS(MqttQoS qos) {
     if (static_cast<unsigned int>(qos) > 2)
@@ -50,58 +70,65 @@ public:
         std::lock_guard<std::mutex> control(controlMutex_);
         if (transport_) throw std::logic_error("MQTT client is already started; disconnect first.");
         config_ = config;
+        MqttConnectionId previousConnection;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = false;
             connack_ = 0;
-            state_ = State::Connecting;
-            desired_.clear();
+            connection_.state = State::Connecting;
+            connection_.failure = Failure::None;
+            transportError_ = 0;
+            previousConnection = connection_.id();
             operations_.reset(config.maxPendingOperations, config.maxSubscriptions,
                               config.maxPendingPublishBytes);
+            desired_.clear();
             lastDropWarning_ = {};
+            lastLossWarning_ = {};
         }
         queue_.reset(config.receiveQueueCapacity, config.receiveQueueBytes);
         try {
             transport_ = std::make_unique<Transport>(*this, config);
             int protocol = MQTT_PROTOCOL_V311;
-            check(transport_->opts_set(MOSQ_OPT_PROTOCOL_VERSION, &protocol),
-                  "Cannot set MQTT protocol version.");
+            checkSetup(transport_->opts_set(MOSQ_OPT_PROTOCOL_VERSION, &protocol),
+                       "Cannot set MQTT protocol version.");
             if (config.username)
-                check(transport_->username_pw_set(config.username->c_str(),
+                checkSetup(transport_->username_pw_set(config.username->c_str(),
                     config.password ? config.password->c_str() : nullptr),
                     "Cannot configure MQTT authentication.");
             if (config.tls) {
                 const auto& tls = *config.tls;
-                check(transport_->tls_set(tls.caFile.c_str(), nullptr,
+                checkSetup(transport_->tls_set(tls.caFile.c_str(), nullptr,
                     tls.clientCertFile.empty() ? nullptr : tls.clientCertFile.c_str(),
                     tls.clientKeyFile.empty() ? nullptr : tls.clientKeyFile.c_str()),
                     "Cannot configure MQTT TLS certificates.");
-                check(transport_->tls_opts_set(tls.verifyPeer ? 1 : 0, "tlsv1.2", nullptr),
+                checkSetup(transport_->tls_opts_set(tls.verifyPeer ? 1 : 0, "tlsv1.2", nullptr),
                       "Cannot configure MQTT TLS verification.");
-                check(transport_->tls_insecure_set(!tls.verifyPeer),
+                checkSetup(transport_->tls_insecure_set(!tls.verifyPeer),
                       "Cannot configure MQTT hostname verification.");
             }
-            transport_->reconnect_delay_set(config.reconnectDelayInitial, config.reconnectDelayMax, true);
-            check(transport_->connect_async(config.host.c_str(), config.port, config.keepaliveSeconds),
-                  "Cannot start MQTT connection.");
-            check(transport_->loop_start(), "Cannot start MQTT network thread.");
-            loopStarted_ = true;
+            checkSetup(transport_->threaded_set(true), "Cannot configure MQTT network thread.");
+            worker_ = std::thread([this, previousConnection] { networkLoop(previousConnection); });
             std::unique_lock<std::mutex> lock(mutex_);
             const bool completed = changed_.wait_for(lock, config.connectTimeout, [&] {
-                return state_ == State::Connected || state_ == State::ConnectionFailed;
+                return connection_.state == State::Connected || connection_.state == State::ConnectionFailed;
             });
-            const int connack = connack_;
-            const auto state = state_;
-            lock.unlock();
-            if (!completed) throw MqttException("MQTT connection timed out.");
-            if (state != State::Connected) {
-                if (connack != 0) throw MqttConnectionException(connack);
-                throw MqttException("MQTT connection failed.");
+            if (!completed)
+                throw MqttConnectionException("MQTT connection timed out.", transportError_, Failure::Temporary);
+            if (connection_.state != State::Connected) {
+                if (connack_ != 0) throw MqttConnectionException(connack_);
+                throw MqttConnectionException("MQTT connection failed.", transportError_, connection_.failure);
             }
+        } catch (const MqttConnectionException& error) {
+            stopLocked();
+            std::lock_guard<std::mutex> lock(mutex_);
+            connection_.state = State::ConnectionFailed;
+            connection_.failure = error.failure();
+            throw;
         } catch (...) {
             stopLocked();
             std::lock_guard<std::mutex> lock(mutex_);
-            state_ = State::ConnectionFailed;
+            connection_.state = State::ConnectionFailed;
+            connection_.failure = Failure::Fatal;
             throw;
         }
     }
@@ -110,46 +137,55 @@ public:
         std::lock_guard<std::mutex> control(controlMutex_);
         stopLocked();
     }
-    State state() const noexcept {
+    MqttConnectionSnapshot snapshot() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        return state_;
+        return connection_.snapshot();
+    }
+    MqttSubscriptionSnapshot subscriptionSnapshot(std::string_view filter) const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = desired_.find(filter);
+        return it == desired_.end() || !it->second.qos
+            ? MqttSubscriptionSnapshot{connection_.id(), {}}
+            : it->second.snapshot;
     }
     MqttDeliveryToken publish(std::string_view text, const std::vector<std::uint8_t>& payload,
-                             MqttQoS qos, bool retain) {
+                             MqttQoS qos, bool retain, std::optional<MqttConnectionId> expected = {}) {
         validQoS(qos);
         const auto topic = validTopic(text, false);
         std::lock_guard<std::mutex> control(controlMutex_);
+        std::lock_guard<std::mutex> submission(submissionMutex_);
         if (payload.size() > config_.maxPayloadBytes)
             throw std::invalid_argument("MQTT payload exceeds configured limit.");
-        return submit(OperationKind::Publish, payload.size(), false, false, [&](int* mid) {
+        return submit(OperationKind::Publish, payload.size(), false, expected, nullptr, {}, [&](int* mid) {
             return transport_->publish(mid, topic.c_str(), static_cast<int>(payload.size()),
                 payload.empty() ? nullptr : payload.data(), static_cast<int>(qos), retain);
         });
     }
-    MqttDeliveryToken subscription(std::string_view text, std::optional<MqttQoS> qos) {
+    MqttDeliveryToken subscription(std::string_view text, std::optional<MqttQoS> qos,
+                                   std::optional<MqttConnectionId> expected = {}) {
         if (qos) validQoS(*qos);
         const auto filter = validTopic(text, true);
         std::lock_guard<std::mutex> control(controlMutex_);
-        std::optional<std::optional<MqttQoS>> previous;
+        std::lock_guard<std::mutex> submission(submissionMutex_);
+        SubscriptionState* entry;
+        bool created = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            requireConnected();
-            const auto it = desired_.find(filter);
-            if (it != desired_.end()) previous.emplace(it->second);
-            else if (desired_.size() >= config_.maxSubscriptions)
+            requireConnected(expected);
+            auto it = desired_.find(filter);
+            if (it == desired_.end() && desired_.size() >= config_.maxSubscriptions)
                 throw MqttException("MQTT subscription filter limit exceeded.");
-            desired_[filter] = qos;
+            auto result = desired_.try_emplace(filter);
+            entry = &result.first->second;
+            created = result.second;
         }
         try {
-            return submit(qos ? OperationKind::Subscribe : OperationKind::Unsubscribe,
-                0, false, false, [&](int* mid) {
-                    return qos ? transport_->subscribe(mid, filter.c_str(), static_cast<int>(*qos))
-                               : transport_->unsubscribe(mid, filter.c_str());
-                });
+            return submitSubscription(filter, *entry, qos, false, expected);
         } catch (...) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (previous) desired_[filter] = *previous;
-            else desired_.erase(filter);
+            if (created) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                desired_.erase(filter);
+            }
             throw;
         }
     }
@@ -184,7 +220,6 @@ private:
                 const bool ok = count == 1 && granted && granted[0] >= 0 && granted[0] <= 2;
                 owner_.acknowledge(OperationKind::Subscribe, mid,
                     {ok ? Status::Completed : Status::Rejected, ok ? granted[0] : -1});
-                if (!ok) logging::log(logging::Level::Warn, "Mqtt", "Broker rejected a subscription.");
             });
         }
         void on_unsubscribe(int mid) override {
@@ -202,32 +237,24 @@ private:
 
     template<class F> void callback(F&& action) noexcept {
         try { action(); }
-        catch (...) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                state_ = State::ConnectionFailed;
-                operations_.cancel(true);
-                changed_.notify_all();
-            }
-            queue_.stop();
-            // disconnect does not join. The application thread owns loop_stop.
-            if (transport_) transport_->disconnect();
-            logging::log(logging::Level::Error, "Mqtt", "MQTT callback processing failed.");
-        }
+        catch (...) { failLocal(); }
     }
-    void requireConnected() const {
-        if (stopping_ || state_ != State::Connected)
+    void requireConnected(std::optional<MqttConnectionId> expected) const {
+        if (stopping_ || connection_.state != State::Connected)
             throw MqttException("MQTT client is not connected.");
+        if (expected && *expected != connection_.id())
+            throw MqttException("MQTT connection changed before the operation.");
     }
     template<class F> MqttDeliveryToken submit(OperationKind kind, std::size_t bytes,
-                                              bool internal, bool restoring, F&& send) {
+        bool restoring, std::optional<MqttConnectionId> expected, SubscriptionState* subscription,
+        std::optional<MqttQoS> qos, F&& send) {
         MqttDeliveryToken token;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!restoring) requireConnected();
-            else if (stopping_ || state_ != State::Connecting)
+            if (!restoring) requireConnected(expected);
+            else if (stopping_ || connection_.state != State::Connecting)
                 throw MqttException("MQTT restoration was stopped.");
-            token = operations_.begin(kind, bytes, internal);
+            token = operations_.begin(kind, bytes, restoring);
         }
         int mid = 0;
         // No client lock crosses this call: an ACK can run synchronously or race
@@ -238,10 +265,28 @@ private:
             operations_.abort(token);
             throw MqttException("Cannot submit MQTT operation.", rc);
         }
-        try { operations_.registerMid(token, mid); }
-        catch (...) { operations_.abort(token); throw; }
+        SubscriptionState previous;
+        if (subscription) {
+            previous = *subscription;
+            const auto result = operations_.peek(token);
+            *subscription = {qos, token, {connection_.id(), result}};
+        }
+        try { operations_.registerMid(token, mid, qos ? subscription : nullptr); }
+        catch (...) {
+            if (subscription) *subscription = previous;
+            operations_.abort(token);
+            throw;
+        }
         changed_.notify_all();
         return token;
+    }
+    MqttDeliveryToken submitSubscription(const std::string& filter, SubscriptionState& entry,
+        std::optional<MqttQoS> qos, bool restoring, std::optional<MqttConnectionId> expected = {}) {
+        return submit(qos ? OperationKind::Subscribe : OperationKind::Unsubscribe,
+            0, restoring, expected, &entry, qos, [&](int* mid) {
+                return qos ? transport_->subscribe(mid, filter.c_str(), static_cast<int>(*qos))
+                           : transport_->unsubscribe(mid, filter.c_str());
+            });
     }
     void acknowledge(OperationKind kind, int mid, MqttOperationResult result) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -249,62 +294,130 @@ private:
         changed_.notify_all();
     }
     void connected(int rc) {
-        std::map<std::string, std::optional<MqttQoS>> restore;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_) return;
             connack_ = rc;
-            if (rc != 0) state_ = State::ConnectionFailed;
-            else {
-                state_ = State::Connecting;
-                restore = desired_;
+            if (rc != 0) {
+                if (rc == 3) transportError_ = MOSQ_ERR_CONN_REFUSED;
+                else failLocked(Failure::Fatal);
+                return;
             }
+            connection_.acceptConnack();
         }
-        if (rc != 0) {
-            // Refused credentials/protocol never enter an automatic retry loop.
-            transport_->disconnect();
-            queue_.stop();
-            changed_.notify_all();
-            return;
-        }
-        for (const auto& item : restore) {
-            const auto& filter = item.first;
-            const auto qos = item.second;
-            submit(qos ? OperationKind::Subscribe : OperationKind::Unsubscribe, 0, true, true,
-                [&](int* mid) {
-                    return qos ? transport_->subscribe(mid, filter.c_str(), static_cast<int>(*qos))
-                               : transport_->unsubscribe(mid, filter.c_str());
-                });
+        // Public requests can only modify the set of filters while Connected.
+        // The network worker has already passed the submission barrier.
+        for (auto& [filter, entry] : desired_) {
+            try { submitSubscription(filter, entry, entry.qos, true); }
+            catch (const MqttException& error) {
+                if (classifyTransportError(error.errorCode()) != Failure::Temporary) throw;
+                disconnected(error.errorCode());
+                return;
+            }
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!stopping_) state_ = State::Connected;
+            if (!stopping_) connection_.state = State::Connected;
             changed_.notify_all();
         }
         logging::log(logging::Level::Info, "Mqtt", "Connected to MQTT broker.");
     }
-    void disconnected(int rc) {
-        bool fatal = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_ || state_ == State::ConnectionFailed) {
+    void cancelSubscriptions() noexcept {
+        for (auto& item : desired_)
+            if (item.second.qos)
+                item.second.snapshot = {connection_.id(), {Status::Cancelled, -1}};
+    }
+    void failLocked(Failure failure) noexcept {
+        connection_.state = State::ConnectionFailed;
+        connection_.failure = failure;
+        operations_.cancel(true);
+        cancelSubscriptions();
+        changed_.notify_all();
+    }
+    void failLocal() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!stopping_) failLocked(Failure::Fatal);
+    }
+    void disconnected(int rc) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_ || connection_.state == State::ConnectionFailed) return;
+        transportError_ = rc == MOSQ_ERR_SUCCESS ? MOSQ_ERR_NO_CONN : rc;
+        connection_.state = State::Connecting;
+        connection_.failure = Failure::Temporary;
+        operations_.cancel(false);
+        cancelSubscriptions();
+        changed_.notify_all();
+    }
+    bool networkStopped() const noexcept { return stopping_ || connection_.state == State::ConnectionFailed; }
+    void networkLoop(MqttConnectionId previousConnection) noexcept {
+        const auto initialConnection = previousConnection;
+        auto delay = std::chrono::seconds(config_.reconnectDelayInitial);
+        const auto maxDelay = std::chrono::seconds(config_.reconnectDelayMax);
+        bool first = true;
+        try {
+            while (true) {
+                {
+                    // Wait out a request accepted on the former socket. New requests
+                    // see Connecting and reject until the worker receives CONNACK.
+                    std::lock_guard<std::mutex> submission(submissionMutex_);
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (networkStopped()) break;
+                    connack_ = 0;
+                    transportError_ = 0;
+                }
+                int rc = first ? transport_->connect_async(config_.host.c_str(), config_.port,
+                                    config_.keepaliveSeconds)
+                               : transport_->reconnect_async();
+                first = false;
+                if (rc == MOSQ_ERR_SUCCESS || rc == MOSQ_ERR_CONN_PENDING) {
+                    while (true) {
+                        rc = transport_->loop(100, 1);
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        if (networkStopped() || rc != MOSQ_ERR_SUCCESS) break;
+                        if (transportError_ != 0) {
+                            rc = transportError_;
+                            break;
+                        }
+                    }
+                }
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (networkStopped()) break;
+                transportError_ = rc;
+                const auto failure = classifyTransportError(rc);
+                if (failure == Failure::Fatal || connection_.id() == initialConnection) {
+                    failLocked(failure);
+                    break;
+                }
+                const bool connectionLost = connection_.id() != previousConnection;
+                if (connectionLost) {
+                    previousConnection = connection_.id();
+                    delay = std::chrono::seconds(config_.reconnectDelayInitial);
+                }
+                connection_.state = State::Connecting;
+                connection_.failure = failure;
+                operations_.cancel(false);
+                cancelSubscriptions();
                 changed_.notify_all();
-                return;
+                const auto now = std::chrono::steady_clock::now();
+                if (connectionLost && now - lastLossWarning_ >= std::chrono::seconds(5)) {
+                    lastLossWarning_ = now;
+                    lock.unlock();
+                    logging::log(logging::Level::Warn, "Mqtt", "MQTT connection lost; reconnecting.");
+                    lock.lock();
+                }
+                changed_.wait_for(lock, delay, [&] { return networkStopped(); });
+                delay = std::min(delay * 2, maxDelay);
             }
-            fatal = rc == MOSQ_ERR_TLS || rc == MOSQ_ERR_AUTH || rc == MOSQ_ERR_PROTOCOL;
-            state_ = fatal ? State::ConnectionFailed : State::Connecting;
-            operations_.cancel(fatal);
-            changed_.notify_all();
-        }
-        if (fatal) {
-            transport_->disconnect();
-            queue_.stop();
-        }
-        logging::log(logging::Level::Warn, "Mqtt",
-            fatal ? "MQTT connection failed; automatic retry stopped."
-                  : "MQTT connection lost; reconnecting.");
+        } catch (...) { failLocal(); }
+        queue_.stop();
+        if (transport_->disconnect() == MOSQ_ERR_SUCCESS) transport_->loop(0, 1);
     }
     void received(const mosquitto_message* message) {
+        MqttMessage copy;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_ || !connection_.tag(copy)) return;
+        }
         if (!message || !message->topic || message->payloadlen < 0 ||
             static_cast<std::size_t>(message->payloadlen) > config_.maxPayloadBytes ||
             (message->payloadlen && !message->payload)) {
@@ -312,7 +425,6 @@ private:
             warnDrop();
             return;
         }
-        MqttMessage copy;
         copy.topic = message->topic;
         copy.qos = static_cast<MqttQoS>(message->qos);
         copy.retain = message->retain;
@@ -338,24 +450,18 @@ private:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = true;
-            state_ = State::Disconnecting;
+            connection_.state = State::Disconnecting;
             operations_.cancel(true);
+            cancelSubscriptions();
             changed_.notify_all();
         }
         queue_.stop();
-        if (transport_) {
-            transport_->disconnect();
-            if (loopStarted_) {
-                // Joining is always outside callback and queue locks. No forced
-                // cancellation can unwind through C++ allocation or mutex code.
-                transport_->loop_stop(false);
-                loopStarted_ = false;
-            }
-            transport_.reset();
-        }
+        if (worker_.joinable()) worker_.join();
+        transport_.reset();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            state_ = State::Disconnected;
+            connection_.state = State::Disconnected;
+            connection_.failure = Failure::None;
             changed_.notify_all();
         }
     }
@@ -365,17 +471,21 @@ private:
     detail::MosquittoGlobal runtime_;
     mutable std::mutex mutex_;
     std::mutex controlMutex_;
+    std::mutex submissionMutex_;
     std::condition_variable changed_;
-    State state_ = State::Disconnected;
-    bool stopping_ = true, loopStarted_ = false;
+    detail::ConnectionState connection_;
+    bool stopping_ = true;
     int connack_ = 0;
+    int transportError_ = 0;
     MqttConfig config_;
     detail::MessageQueue queue_;
     detail::OperationTracker operations_;
     // nullopt is an unsubscribe intent, replayed even for a persistent session.
-    std::map<std::string, std::optional<MqttQoS>> desired_;
+    std::map<std::string, SubscriptionState, std::less<>> desired_;
     std::chrono::steady_clock::time_point lastDropWarning_{};
+    std::chrono::steady_clock::time_point lastLossWarning_{};
     std::unique_ptr<Transport> transport_;
+    std::thread worker_;
 };
 
 MosquittoClient::MosquittoClient() : impl_(std::make_unique<Impl>()) {}
@@ -389,23 +499,42 @@ void MosquittoClient::connect(const MqttConfig& config) {
 }
 void MosquittoClient::disconnect() noexcept { if (impl_) impl_->stop(); }
 MqttConnectionState MosquittoClient::state() const noexcept {
-    return impl_ ? impl_->state() : State::Disconnected;
+    return connectionSnapshot().state;
 }
 bool MosquittoClient::isConnected() const noexcept { return state() == State::Connected; }
+MqttConnectionSnapshot MosquittoClient::connectionSnapshot() const noexcept {
+    return impl_ ? impl_->snapshot() : MqttConnectionSnapshot{};
+}
+MqttSubscriptionSnapshot MosquittoClient::subscriptionSnapshot(std::string_view filter) const noexcept {
+    return impl_ ? impl_->subscriptionSnapshot(filter) : MqttSubscriptionSnapshot{};
+}
 MqttDeliveryToken MosquittoClient::publish(std::string_view topic,
     const std::vector<std::uint8_t>& payload, MqttQoS qos, bool retain) {
     if (!impl_) throw MqttException("MQTT client was moved from.");
     return impl_->publish(topic, payload, qos, retain);
 }
+MqttDeliveryToken MosquittoClient::publishInConnection(MqttConnectionId connectionId,
+    std::string_view topic, const std::vector<std::uint8_t>& payload, MqttQoS qos, bool retain) {
+    if (!impl_) throw MqttException("MQTT client was moved from.");
+    return impl_->publish(topic, payload, qos, retain, connectionId);
+}
 MqttDeliveryToken MosquittoClient::subscribe(std::string_view filter, MqttQoS qos) {
     if (!impl_) throw MqttException("MQTT client was moved from.");
     return impl_->subscription(filter, qos);
+}
+MqttDeliveryToken MosquittoClient::subscribeInConnection(MqttConnectionId connectionId,
+    std::string_view filter, MqttQoS qos) {
+    if (!impl_) throw MqttException("MQTT client was moved from.");
+    return impl_->subscription(filter, qos, connectionId);
 }
 MqttDeliveryToken MosquittoClient::unsubscribe(std::string_view filter) {
     if (!impl_) throw MqttException("MQTT client was moved from.");
     return impl_->subscription(filter, std::nullopt);
 }
 bool MosquittoClient::tryRead(MqttMessage& message) { return readFor(std::chrono::milliseconds(0), message); }
+std::size_t MosquittoClient::discardQueuedMessages() noexcept {
+    return impl_ ? impl_->queue().discard() : 0;
+}
 bool MosquittoClient::readFor(std::chrono::milliseconds timeout, MqttMessage& message) {
     validTimeout(timeout);
     return impl_ && impl_->queue().readFor(timeout, message);

@@ -1,0 +1,35 @@
+name: smart-home-stand
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.22
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - broker-data:/mosquitto/data
+    healthcheck:
+      test: ["CMD", "mosquitto_sub", "-h", "127.0.0.1", "-t", "$$SYS/broker/version", "-C", "1", "-W", "3"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  zigbee2mqtt:
+    image: ghcr.io/koenkk/zigbee2mqtt:2.7.2
+    restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    devices:
+      - "${ZIGBEE_DEVICE:?Set ZIGBEE_DEVICE in .env}:/dev/ttyZigbee"
+    volumes:
+      - ./data/zigbee2mqtt:/app/data
+    environment:
+      TZ: Europe/Moscow
+    stop_grace_period: 30s
+
+volumes:
+  broker-data:

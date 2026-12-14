@@ -3,6 +3,7 @@
  */
 #include "RuntimeApp.h"
 #include "RuntimeConfig.h"
+#include "ZigbeeRuntime.h"
 #include "logging/Logging.h"
 
 #include <iostream>
@@ -36,6 +37,12 @@ int main(int argc, char *argv[]) {
             const int result = smart_home::runtime::runRuntime(config);
             logging::log(logging::Level::Info, "Main", "Application finished.");
             return result;
+        } catch (const smart_home::runtime::ZigbeeConfigurationError &error) {
+            std::cerr << "Runtime configuration error: " << error.what()
+                      << '\n';
+            logging::log(logging::Level::Error, "Main",
+                         "Invalid Zigbee inventory bindings.");
+            return 2;
         } catch (const std::exception &error) {
             std::cerr << "Runtime failure: " << error.what() << '\n';
             logging::log(logging::Level::Critical, "Main",

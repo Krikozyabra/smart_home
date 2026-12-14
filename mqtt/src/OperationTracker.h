@@ -4,10 +4,17 @@
 #include "mqtt/MqttTypes.h"
 #include <limits>
 #include <map>
+#include <optional>
 
 namespace smart_home::mqtt::detail {
 
 enum class OperationKind { Publish, Subscribe, Unsubscribe };
+
+struct SubscriptionState {
+    std::optional<MqttQoS> qos;
+    MqttDeliveryToken token = 0;
+    MqttSubscriptionSnapshot snapshot;
+};
 
 // Access is protected by the owning client's mutex. No lock may cross an upstream
 // call: QoS 0 can invoke on_publish synchronously, under Mosquitto's callback mutex.
@@ -20,6 +27,7 @@ public:
         std::size_t bytes = 0;
         bool internal = false;
         bool registering = true;
+        SubscriptionState* subscription = nullptr;
     };
     void reset(std::size_t userLimit, std::size_t internalLimit, std::size_t byteLimit) {
         records_.clear();
@@ -44,13 +52,14 @@ public:
         bytes_ += bytes;
         return token;
     }
-    void registerMid(MqttDeliveryToken token, int mid) {
+    void registerMid(MqttDeliveryToken token, int mid, SubscriptionState* subscription = nullptr) {
         auto it = records_.find(token);
         if (it == records_.end()) return;
         auto& record = it->second;
         record.registering = false;
         --registrations_;
         record.mid = mid;
+        record.subscription = subscription;
         if (record.result.status == MqttOperationStatus::Pending) {
             const Key key{record.kind, mid};
             if (byMid_.count(key)) {
@@ -73,7 +82,8 @@ public:
         auto it = records_.find(token);
         if (it == records_.end()) return;
         if (it->second.registering) --registrations_;
-        byMid_.erase(Key{it->second.kind, it->second.mid});
+        const auto mid = byMid_.find(Key{it->second.kind, it->second.mid});
+        if (mid != byMid_.end() && mid->second == token) byMid_.erase(mid);
         erase(it);
         if (registrations_ == 0) early_.clear();
     }
@@ -127,6 +137,9 @@ private:
         bytes_ -= it->second.bytes;
         it->second.bytes = 0;
         it->second.result = result;
+        if (auto* subscription = it->second.subscription;
+            subscription && subscription->token == it->first)
+            subscription->snapshot.result = result;
         byMid_.erase(byMid);
         if (it->second.internal) erase(it);
     }

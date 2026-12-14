@@ -1,12 +1,7 @@
-#include <lbug.hpp>
+#include "../ontology/src/LadybugConfig.h"
 #include <iostream>
 int main() {
-    lbug::main::SystemConfig config;
-    config.bufferPoolSize = 64 * 1024 * 1024;
-    config.maxNumThreads = 2;
-    config.autoCheckpoint = false;
-    config.forceCheckpointOnClose = true;
-    config.throwOnWalReplayFailure = true;
+    auto config = smart_home::ontology::detail::ladybugConfig();
     lbug::main::Database database(":memory:", config);
     lbug::main::Connection connection(&database);
     auto statement = connection.prepare("RETURN $value");
