@@ -210,12 +210,22 @@ target_link_libraries(mqtt_tests PRIVATE SmartHome::Mqtt Threads::Threads)
 add_test(NAME mqtt_tests COMMAND mqtt_tests)
 set_tests_properties(mqtt_tests PROPERTIES TIMEOUT 15)
 
+add_executable(actions_tests ActionsTests.cpp)
+add_executable(actions_mqtt_tests ActionsMqttTests.cpp)
+foreach(action_test actions_tests actions_mqtt_tests)
+    target_include_directories(${action_test} PRIVATE ${PROJECT_SOURCE_DIR}/actions/src)
+    target_link_libraries(${action_test} PRIVATE SmartHome::Actions)
+    set_target_properties(${action_test} PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ${action_test} COMMAND ${action_test})
+    set_tests_properties(${action_test} PROPERTIES TIMEOUT 15)
+endforeach()
+
 option(SMART_HOME_MQTT_INTEGRATION_TESTS "Test MQTT against a temporary loopback broker" ON)
 if(SMART_HOME_MQTT_INTEGRATION_TESTS AND UNIX)
     find_program(SMART_HOME_MOSQUITTO_EXECUTABLE NAMES mosquitto)
     if(SMART_HOME_MOSQUITTO_EXECUTABLE)
         add_executable(mqtt_integration_tests MqttIntegrationTests.cpp)
-        target_link_libraries(mqtt_integration_tests PRIVATE SmartHome::Mqtt
+        target_link_libraries(mqtt_integration_tests PRIVATE SmartHome::Mqtt SmartHome::Actions
             SmartHome::Drivers SmartHome::Execution SmartHome::DeviceManagement Threads::Threads)
         set(MQTT_DEMO_TEST_ARGUMENT)
         if(TARGET smart_home_mqtt_demo)

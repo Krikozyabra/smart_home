@@ -22,7 +22,7 @@ list(APPEND DOXYGEN_PREDEFINED SMART_HOME_HAS_VOICE=1)
 
 set(DOC_INPUTS)
 foreach(MODULE common devices descriptors drivers registry command execution
-               storage device_management discovery logging mqtt ontology oww audio persistence events platform stt tts nlu voice cli src tests)
+               storage device_management discovery logging mqtt actions ontology oww audio persistence events platform stt tts nlu voice cli src tests)
     if(EXISTS "${PROJECT_SOURCE_DIR}/${MODULE}")
         list(APPEND DOC_INPUTS "${PROJECT_SOURCE_DIR}/${MODULE}")
     endif()
@@ -46,6 +46,7 @@ list(APPEND DOC_INPUTS "${PROJECT_SOURCE_DIR}/specs/audio" "${PROJECT_SOURCE_DIR
                       "${PROJECT_SOURCE_DIR}/specs/stt"
                       "${PROJECT_SOURCE_DIR}/specs/tts"
                       "${PROJECT_SOURCE_DIR}/specs/nlu"
+                      "${PROJECT_SOURCE_DIR}/specs/actions"
                       "${PROJECT_SOURCE_DIR}/specs/voice"
                       "${PROJECT_SOURCE_DIR}/specs/cli")
 

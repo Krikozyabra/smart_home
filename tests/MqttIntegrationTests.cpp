@@ -1,4 +1,5 @@
 #include "mqtt/MosquittoClient.h"
+#include "actions/MqttActions.h"
 #include "DeviceManagementTestSupport.h"
 #include "TestUtil.h"
 #include "device_management/DeviceManager.h"
@@ -533,6 +534,44 @@ void retained(LocalBroker& broker) {
     confirmed(publisher, publisher.publish("test/retained", {}, MqttQoS::AtLeastOnce, true));
 }
 
+void serviceBindings(LocalBroker& broker) {
+    using namespace smart_home::actions;
+    MosquittoClient peer;
+    const MqttActionConfig config{broker.config(), "services/weather", "services/music"};
+    peer.connect(config.broker);
+    const std::string weather = R"({"temperature":-8,"description":"Снег."})";
+    confirmed(peer, peer.publish(config.weather_topic, {weather.begin(), weather.end()},
+                                 MqttQoS::AtLeastOnce, true));
+    confirmed(peer, peer.subscribe(config.music_topic, MqttQoS::AtLeastOnce));
+    ActionRegistry registry;
+    registerMqttActions(registry, config);
+    std::atomic_bool cancelled{false};
+    const auto invoke = [&](ServiceAction request) {
+        return registry.execute(request, {std::chrono::steady_clock::now() + 3s, cancelled});
+    };
+    const auto report = invoke({"weather.current", {}});
+    require(report.status == ActionResult::Status::Success && report.reply &&
+                report.reply->find("-8 °C") != std::string::npos &&
+                report.reply->find("Снег.") != std::string::npos,
+            "The registered handler did not read retained weather from the local broker.");
+    const auto music = [&](ServiceAction request, std::string_view expected) {
+        const auto result = invoke(std::move(request));
+        MqttMessage message;
+        require(result.status == ActionResult::Status::Accepted && !result.reply &&
+                    peer.readFor(3s, message) && message.topic == config.music_topic &&
+                    message.qos == MqttQoS::AtLeastOnce &&
+                    std::string(message.payload.begin(), message.payload.end()) == expected,
+                "Music action did not reach the external player with the expected payload.");
+    };
+    music({"music.play", {{"query", std::string("джаз")}}}, R"({"command":"play","query":"джаз"})");
+    music({"music.stop", {}}, R"({"command":"stop"})");
+    MosquittoClient replay;
+    replay.connect(config.broker);
+    confirmed(replay, replay.subscribe(config.music_topic));
+    MqttMessage message;
+    require(!replay.readFor(150ms, message), "A new player received a retained command.");
+}
+
 void limitsAndConcurrency(LocalBroker& broker) {
     auto config = broker.config();
     config.receiveQueueCapacity = 1;
@@ -725,6 +764,7 @@ int main(int argc, char* argv[]) {
         zigbeeCatalogCommands(broker);
         zigbeeBridgeLifecycle(broker);
         retained(broker);
+        serviceBindings(broker);
         limitsAndConcurrency(broker);
         reconnection(broker);
         refused(argv[1]);
