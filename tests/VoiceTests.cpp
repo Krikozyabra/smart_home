@@ -273,13 +273,25 @@ void onsetAndTurnTimeouts() {
     h.awaitState(VoiceState::ListeningWakeWord);
     require(h.turns.empty() && h.stt.samples.copy().empty(),
             "onset timeout produced a turn");
+    const auto before = std::chrono::steady_clock::now();
     h.command();
     h.await(h.turns);
+    const auto deadline = h.turns.front().response_deadline;
+    require(deadline >= before + 250ms &&
+                deadline <= std::chrono::steady_clock::now() + 250ms,
+            "event did not carry the response deadline");
     h.awaitState(VoiceState::ListeningWakeWord);
     h.pipeline.completeTurn(h.turns.front().turn_id, u8"Слишком поздно.");
     h.capture.awaitSnapshot();
     require(h.tts.phrases.copy() == std::vector<std::string>{Fallback},
             "expired turn accepted a reply");
+    h.command();
+    h.await(h.turns, 2);
+    h.pipeline.completeTurn(h.turns.back().turn_id, {});
+    h.awaitState(VoiceState::ListeningWakeWord);
+    require(h.playback.finished.copy().empty() &&
+                h.tts.phrases.copy() == std::vector<std::string>{Fallback},
+            "silent completion must not start synthesis or playback");
 }
 
 void clarificationWithLongAnswer() {

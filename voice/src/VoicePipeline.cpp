@@ -522,6 +522,7 @@ class VoicePipeline::Impl {
             active_turn_ = event.turn_id;
             turn_deadline_ =
                 Clock::now() + Millis{config_.turn_response_timeout_ms};
+            event.response_deadline = turn_deadline_;
         }
         stage = "reactor";
         reactor_.post(bus_, std::move(event));

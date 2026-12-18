@@ -85,7 +85,7 @@ sequenceDiagram
     participant Play as Playback Worker
 
     Cap->>Cap: IAudioCapture::snapshot() -> OWW -> VAD -> STT -> NLU
-    Cap->>Bus: reactor.post(bus, VoiceTurnCompletedEvent{turn_id, nlu_result, transcript})
+    Cap->>Bus: reactor.post(bus, VoiceTurnCompletedEvent{turn_id, transcript, nlu_result, truncated, response_deadline})
     Note over Cap: Ждёт completeTurn(turn_id) с тайм-аутом turn_response_timeout_ms
     Note over Bus: Main выполняет команды/онтологию,<br/>сохраняет снимок, обновляет HomeContextSnapshot<br/>и формирует ответ кириллицей
     Bus->>Play: completeTurn(turn_id, reply_text, expect_clarification)
@@ -131,7 +131,7 @@ sequenceDiagram
 
 - `VoiceConfig` + `validateConfig(const VoiceConfig&)`.
 - События `EventBus`:
-  - `VoiceTurnCompletedEvent { std::uint64_t turn_id; std::string transcript; nlu::NluResult nlu_result; bool truncated_by_max_duration; };`
+  - `VoiceTurnCompletedEvent { std::uint64_t turn_id; std::string transcript; nlu::NluResult nlu_result; bool truncated_by_max_duration; std::chrono::steady_clock::time_point response_deadline; };`
   - `VoiceClarifyTimedOutEvent { std::uint64_t turn_id; };`
   - `VoiceErrorEvent { std::string stage; std::string message; };`
 - Класс `VoicePipeline`:
@@ -155,7 +155,7 @@ sequenceDiagram
 
 ## 7. Срок ответа на сервисную команду
 
-В расширении VC-010 к типу события из раздела 5 добавляется последнее поле
+По VC-010 последнее поле события из раздела 5 содержит
 `std::chrono::steady_clock::time_point response_deadline`. Захват вычисляет
 срок один раз в `offerTurn`. Срок используется конвейером и приложением
 в одном процессе. Сериализация в MQTT и состояние дома не требуется.

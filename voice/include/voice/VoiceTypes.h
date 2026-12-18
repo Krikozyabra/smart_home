@@ -5,6 +5,7 @@
 
 #include "nlu/NluTypes.h"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -28,6 +29,8 @@ struct VoiceTurnCompletedEvent {
     std::string transcript;         ///< Текст, возвращённый STT в UTF-8.
     nlu::NluResult nlu_result;      ///< Собственный результат интерпретации.
     bool truncated_by_max_duration; ///< PCM достиг предельной длительности.
+    /// Абсолютный срок completeTurn(), включая ожидание в очереди реактора.
+    std::chrono::steady_clock::time_point response_deadline{};
 };
 
 /** @brief На озвученный вопрос не получен распознанный ответ. */
