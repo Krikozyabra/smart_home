@@ -19,6 +19,7 @@
 | Системные примитивы и события | [Описание](platform/spec.md) | `platform` |
 | Распознавание речи (STT) | [Описание](stt/spec.md) | `stt` |
 | Понимание естественного языка (NLU) | [Описание](nlu/spec.md) | `nlu` |
+| Сервисные действия | [Описание](actions/spec.md) · [План](actions/plan.md) | `actions` |
 | Синтез речи (TTS) | [Описание](tts/spec.md) | `tts` |
 | Голосовой конвейер (Voice) | [Описание](voice/spec.md) | `voice` |
 | Основной цикл программы | [Описание](runtime/) | `runtime` |

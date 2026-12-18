@@ -152,3 +152,11 @@ sequenceDiagram
 - `tests/VoiceTests.cpp` использует подставные (mock/fake) реализации `IAudioCapture`, `IAudioPlayback`, `IOpenWakeWord`, `ISttRecognizer`, `INluEngine`, `ITtsSynthesizer` и настоящий `events::Reactor` + `events::EventBus`.
 - Синхронизация потоков в тестах выполняется через `std::condition_variable`, промисы и `Reactor::step()`, без произвольных `sleep`.
 - Проверяются: несовместимость форматов аудио в `start()`, короткая фраза <5 с (раннее завершение по тишине), длинная фраза >5 с (запись до паузы), отсечка по `max_utterance_seconds`, таймаут ожидания речи, `turn_id`-рукопожатие и `turn_response_timeout_ms`, `Clarify` с длинным ответом >5 с, пустым STT и таймаутом отмены (`VoiceClarifyTimedOutEvent`), попадание в кэш TTS, полудуплексный сброс буферизованных кадров и вызов `wake_word.reset()`, проброс ошибок в `VoiceErrorEvent` и быстрый `stop()` с прерыванием воспроизведения.
+
+## 7. Срок ответа на сервисную команду
+
+В расширении VC-010 к типу события из раздела 5 добавляется последнее поле
+`std::chrono::steady_clock::time_point response_deadline`. Захват вычисляет
+срок один раз в `offerTurn`. Срок используется конвейером и приложением
+в одном процессе. Сериализация в MQTT и состояние дома не требуется.
+Отмена внешних запросов и сбор ответа остаются у runtime.
