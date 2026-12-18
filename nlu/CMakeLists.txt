@@ -4,8 +4,6 @@ if(NOT SMART_HOME_BUILD_NLU)
 endif()
 
 include(${PROJECT_SOURCE_DIR}/cmake/LlamaCpp.cmake)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(JSON_C REQUIRED IMPORTED_TARGET json-c>=0.15)
 
 add_library(smart_home_nlu STATIC
     src/ActionValidator.cpp
@@ -15,6 +13,7 @@ add_library(smart_home_nlu STATIC
     src/GrammarBuilder.cpp
     src/NluConfig.cpp
     src/RussianTextNorm.cpp
+    src/ServiceExamples.cpp
     src/Stage1FastRouter.cpp
     src/Stage2LlamaFallback.cpp
 )
@@ -25,5 +24,6 @@ set_target_properties(smart_home_nlu PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(smart_home_nlu PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(smart_home_nlu PUBLIC SmartHome::Common SmartHome::Devices
+    SmartHome::Actions
     PRIVATE SmartHome::OnnxRuntime SmartHome::Drivers SmartHome::Logging
-            SmartHome::LlamaCpp PkgConfig::JSON_C)
+            SmartHome::LlamaCpp SmartHome::ActionJson)

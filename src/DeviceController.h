@@ -100,20 +100,19 @@ class DeviceController {
      * драйвер.
      */
     nlu::HomeContextSnapshot homeContext();
-    /** @brief Исполняет один голосовой ход с общим резервом для сохранения.
-     * @param actions Действия в порядке NLU. Уточнения и отказы обрабатывает
-     * VoiceOrchestrator.
-     * @param set_policy Обработчик смены политики уточнений, вызывается
-     * синхронно.
+    /// Выполняет операцию дома внутри текущего пакета и возвращает её реплику.
+    using ApplyHomeAction = std::function<std::string(const nlu::NluAction &)>;
+    /** @brief Резервирует общий слот снимка и передаёт операции дома исполнителю.
+     * @param actions Полный план для предварительной оценки изменений.
      * @param output Приёмник диагностики и состояния снимка.
-     * @return Текст по результатам исполнения и постановки снимка в очередь.
-     * @throws std::invalid_argument При неизвестной операции или действии
-     * уточнения либо отказа.
+     * @param execute Вызывается синхронно при доступном резерве или чтении.
+     * Нельзя сохранять полученный обработчик после возврата из execute.
+     * @return Реплика о сохранении, отказе из-за очереди или пустая строка.
+     * @throws std::invalid_argument При неизвестной операции, вопросе или отказе.
      */
-    std::string
-    executePlan(const std::vector<nlu::NluAction> &actions,
-                const std::function<void(nlu::AmbiguityPolicy)> &set_policy,
-                cli::ICliOutputSink &output);
+    std::string runVoiceBatch(const std::vector<nlu::NluAction> &actions,
+                              cli::ICliOutputSink &output,
+                              const std::function<void(const ApplyHomeAction &)> &execute);
 #endif
 
   private:

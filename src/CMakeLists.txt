@@ -8,10 +8,12 @@ function(add_runtime_app app implementation persistence testing)
     set(config_dependencies ${persistence} SmartHome::Mqtt SmartHome::Drivers)
     if(TARGET SmartHome::Voice)
         target_sources(${implementation} PRIVATE
+            ${src}/ActionSettings.cpp ${src}/ActionPlanExecutor.cpp
             ${src}/DeviceControllerVoice.cpp ${src}/RussianReplyFormatter.cpp
             ${src}/VoiceOrchestrator.cpp ${src}/VoiceRuntimeStack.cpp)
         # RuntimeConfig and the internal orchestration tests use the module's configuration types.
-        list(APPEND config_dependencies SmartHome::Voice)
+        list(APPEND config_dependencies SmartHome::Voice SmartHome::Actions)
+        target_link_libraries(${implementation} PRIVATE SmartHome::ActionJson)
         target_compile_definitions(${implementation} PUBLIC SMART_HOME_HAS_VOICE=1)
     endif()
     target_link_libraries(${implementation} PRIVATE ${config_dependencies}

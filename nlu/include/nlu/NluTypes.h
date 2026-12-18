@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "actions/ActionTypes.h"
 #include "common/DeviceId.h"
 #include "devices/types/Value.h"
 #include "nlu/NluConfig.h"
@@ -138,12 +139,15 @@ struct RejectAction {
     std::string reason;
 };
 
+/// @brief Вызов сервиса с идентификатором из каталога и именованными параметрами.
+using ServiceAction = actions::ServiceAction;
+
 /// @brief Проверенное действие либо единственный вопрос или отказ по запросу.
 using NluAction =
     std::variant<DeviceOperationAction, GroupOperationAction, ReadStatusAction,
                  SystemAction, SetAmbiguityPolicyAction, AddOrUpdateRoomAction,
                  AssignDeviceRoomAction, AddDeviceRequestAction, ClarifyAction,
-                 RejectAction>;
+                 RejectAction, ServiceAction>;
 
 /// @brief Путь, сформировавший результат интерпретации.
 enum class NluStage {

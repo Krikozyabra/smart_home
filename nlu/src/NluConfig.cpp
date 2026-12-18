@@ -1,6 +1,7 @@
 #include "nlu/NluConfig.h"
 
 #include "ActionValidator.h"
+#include "ServiceExamples.h"
 
 #include <cmath>
 #include <filesystem>
@@ -43,6 +44,7 @@ void validateConfig(const NluConfig &config) {
     if (!detail::validPolicy(config.ambiguity_policy))
         throw std::invalid_argument("Invalid NLU ambiguity policy.");
 
+    detail::indexServiceExamples(config.service_actions);
     readableFile(config.fast_model_path, "fast_model_path");
     readableFile(config.fast_vocab_path, "fast_vocab_path");
     readableFile(config.fast_intents_path, "fast_intents_path");

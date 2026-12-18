@@ -28,7 +28,9 @@ const OperationDescriptor *findOperation(std::string_view ability_id,
 bool validPending(const PendingClarification &pending,
                   const HomeContextSnapshot &context);
 ActionList reject(std::string reason);
+bool isDialogueAction(const NluAction &action);
 ActionList validateActions(ActionList actions,
-                           const HomeContextSnapshot &context);
+                           const HomeContextSnapshot &context,
+                           const actions::ActionCatalog &services);
 
 } // namespace smart_home::nlu::detail

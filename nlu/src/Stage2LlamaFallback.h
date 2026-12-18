@@ -15,8 +15,10 @@ struct FallbackTestHooks {
 
 class Stage2LlamaFallback {
   public:
-    explicit Stage2LlamaFallback(const NluConfig &config);
-    explicit Stage2LlamaFallback(FallbackTestHooks hooks);
+    Stage2LlamaFallback(const NluConfig &config,
+                        const actions::ActionCatalog &services);
+    Stage2LlamaFallback(FallbackTestHooks hooks,
+                        const actions::ActionCatalog &services);
     ~Stage2LlamaFallback();
 
     ActionList interpret(std::string_view user_text,
@@ -26,6 +28,7 @@ class Stage2LlamaFallback {
     class Llama;
     std::unique_ptr<Llama> llama_;
     FallbackTestHooks hooks_;
+    const actions::ActionCatalog &services_;
     std::optional<std::uint64_t> prepared_revision_;
 };
 

@@ -8,6 +8,7 @@
 #include "persistence/PersistenceConfig.h"
 
 #ifdef SMART_HOME_HAS_VOICE
+#include "ActionSettings.h"
 #include "audio/AudioConfig.h"
 #include "audio/PlaybackConfig.h"
 #include "nlu/NluConfig.h"
@@ -32,6 +33,7 @@ struct VoiceSettings {
     nlu::NluConfig nlu;
     tts::TtsConfig tts;
     voice::VoiceConfig pipeline;
+    ActionSettings actions;
 };
 #endif
 

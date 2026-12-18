@@ -1,3 +1,4 @@
+#include "../nlu/src/Testing.h"
 #include "DriversZigbeeClient.h"
 #include "PersistenceTestSupport.h"
 #include "RussianReplyFormatter.h"
@@ -6,6 +7,7 @@
 #include "cli/StreamCliSink.h"
 #include "drivers/Zigbee2MqttCatalog.h"
 
+#include <future>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -51,11 +53,13 @@ class ScriptedNlu final : public INluEngine {
 class Home {
   public:
     explicit Home(const persistence::PersistenceConfig &config,
-                  Zigbee2Mqtt *zigbee = nullptr)
-        : store(config), devices(store, bus, zigbee, zigbee != nullptr),
-          pipeline(voiceConfig(), capture, playback, wake, recognizer, nlu, tts,
+                  Zigbee2Mqtt *zigbee = nullptr, ActionSettings settings = {},
+                  VoiceConfig config_voice = voiceConfig())
+        : services(std::move(settings)), store(config),
+          devices(store, bus, zigbee, zigbee != nullptr),
+          pipeline(config_voice, capture, playback, wake, recognizer, nlu, tts,
                    reactor, bus),
-          orchestrator(pipeline, devices, bus, output),
+          orchestrator(pipeline, devices, bus, output, reactor, services),
           turns(bus.subscribe<VoiceTurnCompletedEvent>([this](const auto &) {
               require(std::this_thread::get_id() == owner,
                       "turn executed off reactor thread");
@@ -83,7 +87,7 @@ class Home {
         else
             capture.add({Wake, 3200, 3200, 0, 0});
         waitFor([&] { return completed == next; });
-        playback.finished.await(next);
+        waitFor([&] { return playback.finished.copy().size() == next; });
         const auto expected = question ? VoiceState::WaitingClarifyOnset
                                        : VoiceState::ListeningWakeWord;
         require(capture.await([&] { return pipeline.state() == expected; }),
@@ -99,6 +103,7 @@ class Home {
                 "expected a single complete generation for the turn");
         store.acknowledge(results[0], output);
     }
+    ActionSettings services;
     events::EventBus bus;
     events::Reactor reactor;
     RuntimeStore store;
@@ -389,6 +394,198 @@ void zigbeeTurn(const persistence::PersistenceConfig &config) {
             "Telemetry must refresh the voice context and local read must not "
             "publish");
 }
+using Result = actions::ActionResult;
+
+void configuredCommands(const persistence::PersistenceConfig &config) {
+    persistence_test::Directory input;
+    const auto path = input.path / "actions.json";
+    persistence_test::writeFile(path, R"({
+      "replies":[{"id":"local.name","phrases":["Как тебя зовут"],"reply":"Нафаня."}],
+      "scenarios":[
+        {"id":"local.day","phrases":["Доброе утро"],"actions":[
+          {"action":"service","id":"assistant.greeting","arguments":{}},
+          {"action":"group","room_id":"living_room","ability_id":"brightness","operation_id":"brightness.set","arguments":[60]},
+          {"action":"service","id":"local.name","arguments":{}}
+        ]},
+        {"id":"local.missing","phrases":["Вечер"],"actions":[
+          {"action":"device","device_id":1,"operation_id":"brightness.set","arguments":[12]},
+          {"action":"device","device_id":999,"operation_id":"brightness.set","arguments":[12]}
+        ]}
+      ]
+    })");
+    NluConfig nlu_config;
+    auto settings = loadActions(path.string(), nlu_config.service_actions);
+    auto engine = nlu::detail::NluTestAccess::create(nlu_config, {}, {});
+    Home h(config, nullptr, std::move(settings));
+    const auto say = [&](std::string_view phrase) {
+        const auto plan = engine.interpret(phrase, h.devices.homeContext());
+        require(plan.used_stage == NluStage::FastRouter,
+                "Unexpected model inference");
+        return h.turn(plan.actions);
+    };
+    require(say("Нафаня, как тебя зовут?") == "Нафаня." &&
+                say("Привет!") == "Привет!" &&
+                say("Который час?").find("Сейчас") == 0,
+            "Configured or local reply failed in an empty home");
+    h.devices.scan(h.output);
+    h.committed();
+    const auto revision = h.store.revision();
+    require(say("Вечер") == "Не удалось выполнить запрос." &&
+                h.store.revision() == revision,
+            "A missing target did not reject the entire scenario");
+    const auto reply = say("Доброе утро");
+    require(reply == "Привет! лайт один яркость шестьдесят. лайт два яркость "
+                     "шестьдесят. Нафаня. Сохранение запрошено.",
+            "Unexpected scenario reply or order: " + reply);
+    h.committed();
+    require(h.store.revision() == revision + 1 &&
+                h.playback.finished.copy().size() == 5,
+            "Scenario did not use one save and one reply");
+}
+
+void serviceResults(const persistence::PersistenceConfig &config) {
+    ActionSettings settings;
+    std::atomic<int> calls{0};
+    const auto main_thread = std::this_thread::get_id();
+    settings.registry.add({"test.data", "Показание", {"Сводка"}, {}},
+                          [&](const auto &, const auto &) {
+                              ++calls;
+                              if (std::this_thread::get_id() == main_thread)
+                                  throw std::logic_error("Executed in reactor");
+                              return Result{Result::Status::Success,
+                                            "На улице -2 °C."};
+                          });
+    settings.registry.add({"test.fail", "Сбой", {"Проверка"}, {}},
+                          [](const auto &, const auto &) -> Result {
+                              throw std::runtime_error("PRIVATE");
+                          });
+    settings.registry.add({"test.silent", "Плеер", {"Музыка"}, {}},
+                          [](const auto &, const auto &) {
+                              return Result{Result::Status::Accepted,
+                                            std::nullopt};
+                          });
+    settings.registry.add({"test.empty", "Ошибка", {"Ошибка"}, {}},
+                          [](const auto &, const auto &) {
+                              return Result{Result::Status::Failed,
+                                            std::nullopt};
+                          });
+    Home h(config, nullptr, std::move(settings));
+    h.devices.scan(h.output);
+    h.committed();
+    const auto revision = h.store.revision();
+    const ServiceAction data{"test.data", {}}, silent{"test.silent", {}};
+    const DeviceOperationAction write{1, "brightness.set", {65}};
+    require(h.turn({write, ServiceAction{"test.unknown", {}}}) ==
+                    "Не удалось выполнить запрос." &&
+                h.store.revision() == revision,
+            "Missing service admitted a preceding device change");
+    require(h.turn(std::vector<NluAction>(33, data)) ==
+                "Не удалось выполнить запрос.",
+            "Oversized plan was accepted");
+    {
+        auto held = h.store.worker().reserve();
+        require(
+            held &&
+                h.turn({data, write}).find("Очередь сохранения заполнена") == 0,
+            "A full save queue must reject the complete mixed turn");
+        const auto text = h.turn({data, silent, ServiceAction{"test.fail", {}},
+                                  ServiceAction{"test.empty", {}}});
+        require(text == "На улице минус два градуса Цельсия. Не удалось "
+                        "выполнить действие. Не удалось выполнить действие." &&
+                    h.errors.str().find("PRIVATE") == std::string::npos &&
+                    h.store.revision() == revision && calls == 1,
+                "Failure isolation or reservation failed: " + text);
+    }
+    const auto before = h.tts.phrases.copy();
+    const auto finished = h.playback.finished.copy();
+    const auto next = h.completed + 1;
+    h.nlu.next({silent});
+    h.capture.add({Wake, 3200, 3200, 0, 0});
+    h.waitFor([&] {
+        return h.completed == next &&
+               h.pipeline.state() == VoiceState::ListeningWakeWord;
+    });
+    require(h.tts.phrases.copy() == before &&
+                h.playback.finished.copy() == finished,
+            "Intentional silence was converted into rejection");
+}
+
+void delayedService(const persistence::PersistenceConfig &config) {
+    std::promise<void> release;
+    auto gate = release.get_future();
+    Observations<int> entered;
+    std::atomic<int> calls{0};
+    ActionSettings settings;
+    settings.registry.add({"test.wait", "Ожидание", {"Подожди"}, {}},
+                          [&](const auto &, const auto &) {
+                              entered.add(1);
+                              gate.wait_for(3s);
+                              return Result{Result::Status::Success,
+                                            "Старый ответ."};
+                          });
+    settings.registry.add({"test.done", "Ответ", {"Ответь"}, {}},
+                          [&](const auto &, const auto &) {
+                              ++calls;
+                              return Result{Result::Status::Success,
+                                            "Свежий ответ."};
+                          });
+    auto voice = Home::voiceConfig();
+    voice.turn_response_timeout_ms = 600;
+    Home h(config, nullptr, std::move(settings), voice);
+    const ServiceAction done{"test.done", {}};
+    h.nlu.next({done, ServiceAction{"test.wait", {}}, done});
+    h.capture.add({Wake, 3200, 3200, 0, 0});
+    h.waitFor([&] { return h.completed == 1; });
+    entered.await(1);
+    bool served = false;
+    h.reactor.post([&] {
+        h.devices.list(h.output);
+        served = true;
+    });
+    h.waitFor([&] { return served; });
+    require(h.pipeline.state() == VoiceState::ProcessingTurn,
+            "Reactor was blocked waiting for a service");
+    h.waitFor(
+        [&] { return h.pipeline.state() == VoiceState::ListeningWakeWord; });
+    require(h.tts.phrases.copy().back() ==
+                "Свежий ответ. Не удалось дождаться ответа сервиса.",
+            "Deadline lost partial results or failed to report timeout");
+    h.nlu.next({done});
+    h.capture.add({Wake, 3200, 3200, 0, 0});
+    h.waitFor([&] { return h.completed == 2; });
+    release.set_value();
+    h.waitFor(
+        [&] { return h.pipeline.state() == VoiceState::ListeningWakeWord; });
+    require(calls == 2 && h.playback.finished.copy().size() == 2 &&
+                h.tts.phrases.copy().back() == "Свежий ответ.",
+            "Cancelled action ran or stale completion reached a new turn");
+}
+
+void stopService(const persistence::PersistenceConfig &config) {
+    Observations<int> entered;
+    std::atomic_bool cancelled{false};
+    ActionSettings settings;
+    settings.registry.add(
+        {"test.wait", "Ожидание", {"Жди"}, {}},
+        [&](const auto &, const actions::ActionContext &context) {
+            entered.add(1);
+            while (!context.expired())
+                std::this_thread::yield();
+            cancelled = context.cancelled.load();
+            return Result{Result::Status::Failed, {}};
+        });
+    Home h(config, nullptr, std::move(settings));
+    const ServiceAction wait{"test.wait", {}};
+    h.nlu.next({wait, wait});
+    h.capture.add({Wake, 3200, 3200, 0, 0});
+    h.waitFor([&] { return h.completed == 1; });
+    entered.await(1);
+    h.orchestrator.stop();
+    h.reactor.step(0);
+    require(cancelled && entered.copy().size() == 1 &&
+                h.playback.finished.copy().empty(),
+            "Stop did not cancel and join the running handler");
+}
 } // namespace
 
 int main() {
@@ -399,6 +596,10 @@ int main() {
         clarificationAndFailure({disk.path / "dialogue", ram.path, 1});
         contextFailureDuringTurn({disk.path / "context", ram.path, 1});
         zigbeeTurn({disk.path / "zigbee", ram.path, 1});
+        configuredCommands({disk.path / "commands", ram.path, 1});
+        serviceResults({disk.path / "results", ram.path, 1});
+        delayedService({disk.path / "delayed", ram.path, 1});
+        stopService({disk.path / "stop", ram.path, 1});
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

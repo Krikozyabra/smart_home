@@ -134,6 +134,79 @@ void configuration() {
          {"--oww-model", "--stt-tokens", "--nlu-vocab", "--tts-model"})
         expectException<std::invalid_argument>(
             [&] { parse({flag, "/missing/model"}); });
+    const auto &local = settings.nlu.service_actions;
+    require(local.find("assistant.greeting") && local.find("clock.time") &&
+                local.find("clock.date") && !local.find("weather.current"),
+            "unexpected default service catalog");
+    const auto actions = (dir.path() / "commands.json").string();
+    std::ofstream(file, std::ios::app) << "actions-config=/missing/from-file\n";
+    setenv("SMART_HOME_ACTIONS_CONFIG", "/missing/from-env", 1);
+    std::ofstream(actions) << R"({
+      "mqtt":{"host":"localhost","weather_topic":"weather/current","music_topic":"music/set"},
+      "replies":[{"id":"my.name","phrases":["Кто ты"],"reply":"Нафаня."}],
+      "scenarios":[{"id":"my.music","phrases":["Музыку"],
+        "actions":[{"action":"service","id":"music.play","arguments":{"query":"джаз"}}]}]
+    })";
+    const auto custom = parse({"--actions-config", actions}).voice.value();
+    require(custom.nlu.service_actions.find("weather.current") &&
+                custom.nlu.service_actions.find("music.play") &&
+                custom.nlu.service_actions.find("music.stop") &&
+                custom.nlu.service_actions.find("my.music") &&
+                custom.actions.scenarios.at("my.music").size() == 1 &&
+                custom.actions.registry.catalog().find("my.name") &&
+                !custom.actions.registry.catalog().find("my.music"),
+            "actions config did not bind handlers and scenarios");
+    setenv("SMART_HOME_ACTIONS_CONFIG", actions.c_str(), 1);
+    require(parse({}).voice->actions.scenarios.size() == 1,
+            "voice file overrode actions environment");
+    expectException<std::invalid_argument>(
+        [] { parse({"--actions-config="}); });
+    const auto invalid = [&](std::string_view value) {
+        std::ofstream(actions, std::ios::binary) << value;
+        expectException<std::invalid_argument>([] { parse({}); });
+    };
+    for (
+        const auto *value :
+        {"",
+         "[]",
+         "null",
+         "{",
+         "{}{}",
+         "{\"bad\":1}",
+         "{\"mqtt\":null}",
+         R"({"mqtt":{"host":"test","weather_topic":"home/+"}})",
+         R"({"replies":[],"repl\u0069es":[]})",
+         R"({"mqtt":{"host":"test","music_topic":"a","music_topic":"b"}})",
+         R"({"replies":[{"id":"name.id","phrases":["Имя"],"reply":"\uD834"}]})",
+         R"({"replies":[{"id":"name.id","phrases":["Имя"],"reply":"\u00a0"}]})",
+         R"({"scenarios\u0000unexpected":[]})",
+         R"({"mqtt":{"host":"test","port":65536,"music_topic":"music"}})",
+         R"({"mqtt":{"host":"test","password":"invalid"}})",
+         R"({"replies":[{"id":"clock.time","phrases":["Час"],"reply":"Нет"}]})",
+         R"({"replies":[{"id":"test.name","phrases":["Привет!"],"reply":"Да"}]})",
+         R"({"replies":[{"id":"test.name","phrases":[1],"reply":"Да"}]})",
+         R"({"scenarios":[{"id":"my.bad","phrases":["Тест"],"actions":[]}]})",
+         R"({"scenarios":[{"id":"my.bad","phrases":["Тест"],"actions":[{"action":"save"}]}]})",
+         R"({"scenarios":[{"id":"my.bad","phrases":["Тест"],"actions":[{"action":"service","id":"my.bad","arguments":{}}]}]})",
+         R"({"scenarios":[{"id":"my.bad","phrases":["Тест"],"actions":[{"action":"service","id":"clock.time","arguments":{"bad":1}}]}]})"}) {
+        invalid(value);
+    }
+    invalid(std::string(65535, ' ') + "{}");
+    invalid("{\"replies\":[\"\xff\"]}");
+    std::string too_many =
+        R"({"scenarios":[{"id":"many.steps","phrases":["Много"],"actions":[)";
+    for (int i = 0; i < 17; ++i) {
+        if (i)
+            too_many += ",";
+        too_many += R"({"action":"service","id":"clock.date","arguments":{}})";
+    }
+    invalid(too_many + "]}]}");
+    std::ofstream(actions) << "{}";
+    unsetenv("SMART_HOME_ACTIONS_CONFIG");
+    expectException<std::invalid_argument>([] { parse({}); });
+    std::ofstream(file, std::ios::app) << "actions-config=" << actions << "\n";
+    require(parse({}).voice->actions.scenarios.empty(),
+            "empty catalog file not accepted");
     const auto valid_size = std::filesystem::file_size(file);
     std::ofstream(file, std::ios::app) << "typo=yes\n";
     expectException<std::invalid_argument>([] { parse({}); });
@@ -141,6 +214,8 @@ void configuration() {
     std::ofstream(file, std::ios::app) << "# \xff\n";
     expectException<std::invalid_argument>([] { parse({}); });
 #else
+    expectException<std::invalid_argument>(
+        [] { parse({"--actions-config=commands.json"}); });
     setenv("SMART_HOME_TTS_SPEAKER", "xenia", 1);
     expectException<std::invalid_argument>([] { parse({}); });
 #endif

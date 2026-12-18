@@ -298,11 +298,13 @@ class Stage2LlamaFallback::Llama {
     std::vector<llama_token_data> candidates_;
 };
 
-Stage2LlamaFallback::Stage2LlamaFallback(const NluConfig &config)
-    : llama_(std::make_unique<Llama>(config)) {}
+Stage2LlamaFallback::Stage2LlamaFallback(
+    const NluConfig &config, const actions::ActionCatalog &services)
+    : llama_(std::make_unique<Llama>(config)), services_(services) {}
 
-Stage2LlamaFallback::Stage2LlamaFallback(FallbackTestHooks hooks)
-    : hooks_(std::move(hooks)) {}
+Stage2LlamaFallback::Stage2LlamaFallback(
+    FallbackTestHooks hooks, const actions::ActionCatalog &services)
+    : hooks_(std::move(hooks)), services_(services) {}
 
 Stage2LlamaFallback::~Stage2LlamaFallback() = default;
 
@@ -311,7 +313,8 @@ ActionList Stage2LlamaFallback::interpret(std::string_view user_text,
     if (prepared_revision_ != context.topology_revision) {
         prepared_revision_.reset();
         auto system = std::string(instructions) + topologyJson(context);
-        const auto grammar = buildGrammar(context);
+        system += serviceCatalogJson(services_);
+        const auto grammar = buildGrammar(context, services_);
         if (llama_)
             llama_->prepare(std::move(system), grammar);
         else if (hooks_.prepare)

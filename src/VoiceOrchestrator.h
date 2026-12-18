@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "DeviceController.h"
+#include "ActionPlanExecutor.h"
 #include "voice/VoicePipeline.h"
 
 namespace smart_home::runtime {
@@ -15,10 +15,13 @@ class VoiceOrchestrator {
      * @param devices Контроллер для выполнения плана и получения снимка дома.
      * @param bus Шина доставки событий на потоке реактора.
      * @param output Приёмник диагностики и статусов сохранения.
-     * @pre Все четыре зависимости живут дольше оркестратора.
+     * @param reactor Реактор для событий и срока выполнения сервисов.
+     * @param settings Реестр и сценарии текущего запуска.
+     * @pre Все зависимости живут дольше оркестратора.
      */
     VoiceOrchestrator(voice::VoicePipeline &pipeline, DeviceController &devices,
-                      events::EventBus &bus, cli::ICliOutputSink &output);
+                      events::EventBus &bus, cli::ICliOutputSink &output,
+                      events::Reactor &reactor, const ActionSettings &settings);
     ~VoiceOrchestrator();
     /** @brief Передаёт начальный снимок и запускает обработку аудио.
      * @pre Вызывается один раз после создания оркестратора.
@@ -35,7 +38,9 @@ class VoiceOrchestrator {
     voice::VoicePipeline &pipeline_;
     DeviceController &devices_;
     cli::ICliOutputSink &output_;
+    ActionPlanExecutor executor_;
     std::optional<std::uint64_t> question_turn_;
+    std::uint64_t last_turn_ = 0;
     events::Subscription turn_, timeout_, error_, home_changed_;
 };
 } // namespace smart_home::runtime

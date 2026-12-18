@@ -60,7 +60,8 @@ class RuntimeApp {
 #ifdef SMART_HOME_HAS_VOICE
         if (config.voice) {
             stack_.emplace(*config.voice, reactor_, bus_);
-            voice_.emplace(stack_->pipeline(), devices_, bus_, output_);
+            voice_.emplace(stack_->pipeline(), devices_, bus_, output_,
+                           reactor_, config.voice->actions);
             voice_->start();
         }
 #endif
@@ -85,8 +86,8 @@ class RuntimeApp {
         reactor_.removeHandler(STDIN_FILENO);
         command_.cancel();
 #ifdef SMART_HOME_HAS_VOICE
-        voice_.reset(); // Joins both workers and cancels delivery of queued
-                        // turns.
+        // Stop queued turns and join the voice and service workers.
+        voice_.reset();
         stack_.reset();
 #endif
         zigbee_timer_.cancel();

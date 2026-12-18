@@ -24,6 +24,7 @@ nlu/
   include/nlu/
     NluConfig.h          # Настройки каскада, AmbiguityPolicy и validateConfig()
     NluTypes.h           # HomeContextSnapshot, NluAction, NluResult, PendingClarification
+    ActionPlan.h         # Декодирование и проверка плана без запуска моделей
     INluEngine.h         # Публичный интерфейс движка
     CascadeNluEngine.h   # PIMPL-реализация Way 6A
   src/
@@ -34,6 +35,7 @@ nlu/
     GrammarBuilder.h/.cpp
     ActionValidator.h/.cpp
     Clarification.h/.cpp
+    ServiceExamples.h/.cpp
     FastActions.cpp
     RussianTextNorm.h/.cpp
     Testing.h            # Приватные тестовые швы для NluTests
@@ -43,8 +45,8 @@ nlu/
 - Пространство имён: `smart_home::nlu`.
 - Статическая библиотека `smart_home_nlu` (`SmartHome::Nlu`), опция CMake `SMART_HOME_BUILD_NLU` (по умолчанию `OFF`).
 - Зависимости:
-  - `PUBLIC`: `SmartHome::Common`, `SmartHome::Devices` (типы `DeviceId`, `Value`, `Color`).
-  - `PRIVATE`: `SmartHome::OnnxRuntime`, `SmartHome::LlamaCpp` (через `cmake/LlamaCpp.cmake`), `SmartHome::Drivers` (доступ к `CapabilityCatalog` при валидации), `SmartHome::Logging` и `json-c` для вывода JSON.
+  - `PUBLIC`: `SmartHome::Common`, `SmartHome::Devices` (типы `DeviceId`, `Value`, `Color`), `SmartHome::Actions` (каталог и `ServiceAction`).
+  - `PRIVATE`: `SmartHome::OnnxRuntime`, `SmartHome::LlamaCpp` (через `cmake/LlamaCpp.cmake`), `SmartHome::Drivers` (доступ к `CapabilityCatalog` при валидации), `SmartHome::Logging` и `SmartHome::ActionJson` для обработки JSON через json-c.
 - Сторонние заголовки `onnxruntime_cxx_api.h` и `llama.h` не выходят в `nlu/include/nlu/`.
 
 ---
@@ -57,8 +59,10 @@ flowchart LR
     Norm --> Clar{"Есть PendingClarification?"}
     Clar -- Да --> SlotClar["Сопоставление ответа с кандидатами"]
     SlotClar -- Совпало --> Val["ActionValidator + AmbiguityPolicy"]
-    SlotClar -- Смена темы --> S1["Ступень 1: ONNX-энкодер + разбор сущностей/чисел"]
-    Clar -- Нет --> S1
+    SlotClar -- Смена темы --> Exact{"Совпала вся фраза сервиса без обязательных параметров?"}
+    Clar -- Нет --> Exact
+    Exact -- Да --> Val
+    Exact -- Нет --> S1["Ступень 1: ONNX-энкодер + разбор сущностей/чисел"]
     S1 --> Gate{"Уверенность >= threshold и отрыв >= margin и 1 намерение?"}
     Gate -- Да --> Val
     Gate -- Нет --> S2["Ступень 2: llama.cpp + GBNF + KV-кэш topology_revision"]
@@ -127,6 +131,7 @@ void validateConfig(const NluConfig &config);
   - `AddDeviceRequestAction { std::optional<std::string> preferred_room_id; std::optional<std::string> preferred_name; }` (запрос запуска сканирования для поиска и добавления нового устройства без указания `physical_id`/`driver_id`)
   - `ClarifyAction { std::string question; PendingClarification pending; }`
   - `RejectAction { std::string reason; }`
+  - `ServiceAction` из [библиотеки действий](../actions/design.md), включая ссылки на сценарии.
   - *(Отложено на 2-ю итерацию после `DM-007`/`DM-008` и `ST-010`/`ST-011`)*: `DeleteRoomAction`, `UnassignDeviceRoomAction`, `RenameDeviceAction`, `RemoveDeviceAction`.
 - `NluResult`: `std::vector<NluAction> actions;`, `NluStage used_stage;`, `std::uint64_t latency_ms;`.
 
@@ -232,7 +237,7 @@ ctest --test-dir build -R '^nlu_model_tests$' -V
 
 ## Сервисные действия
 
-Проект расширения. Типы, единицы владения и имена определены в
+Типы, правила владения и имена определены в
 [контракте actions](../actions/design.md). Добавить в конец `NluConfig`
 поле `actions::ActionCatalog service_actions{}`, в `NluTypes.h` псевдоним
 `using ServiceAction = actions::ServiceAction` и вариант в `NluAction`.

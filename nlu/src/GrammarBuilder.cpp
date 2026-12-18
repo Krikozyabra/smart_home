@@ -1,16 +1,20 @@
 #include "GrammarBuilder.h"
 
+#include "ActionJson.h"
 #include "Clarification.h"
 #include "drivers/CapabilityCatalog.h"
+#include "nlu/ActionPlan.h"
 
 #include <json-c/json.h>
 
+#include <algorithm>
 #include <cmath>
 #include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <utility>
 
 namespace smart_home::nlu::detail {
@@ -43,9 +47,12 @@ std::string literal(std::string_view text) {
     return result + '"';
 }
 
+std::string keyRule(std::string_view name, std::string_view rule) {
+    return literal(jsonString(name)) + " ws \":\" ws " + std::string(rule);
+}
+
 std::string fieldRule(std::string_view name, std::string_view rule) {
-    return " ws \",\" ws " + literal(jsonString(name)) + " ws \":\" ws " +
-           std::string(rule);
+    return " ws \",\" ws " + keyRule(name, rule);
 }
 
 std::string actionRule(std::string_view action,
@@ -59,6 +66,55 @@ void appendItem(std::string &items, std::string_view item,
     if (!items.empty())
         items += delimiter;
     items += item;
+}
+
+using ArgumentType = actions::ArgumentType;
+
+const char *serviceType(ArgumentType type) {
+    switch (type) {
+    case ArgumentType::String:
+        return "text";
+    case ArgumentType::Integer:
+        return "integer";
+    case ArgumentType::Boolean:
+        return "boolean";
+    }
+    throw std::logic_error("Invalid NLU service argument type.");
+}
+
+std::string serviceArguments(std::string &rules,
+                             const actions::ActionDescriptor &service,
+                             const std::string &rule) {
+    if (service.arguments.empty())
+        return R"("{" ws "}")";
+
+    const auto tail = [&](std::size_t index) -> std::string {
+        return index < service.arguments.size()
+                   ? " " + rule + "-tail-" + std::to_string(index)
+                   : "";
+    };
+
+    // The first key has no comma. Leading optional keys can each start
+    // the object, up to and including the first required key.
+    std::string first;
+    bool required = false;
+    for (std::size_t i = 0; i < service.arguments.size() && !required; ++i) {
+        const auto &argument = service.arguments[i];
+        appendItem(first, keyRule(argument.name, serviceType(argument.type)) +
+                              tail(i + 1),
+                   " | ");
+        required = argument.required;
+    }
+    // All following keys carry their comma. Sharing suffix rules keeps
+    // grammar size linear even when every key is optional.
+    for (std::size_t i = 1; i < service.arguments.size(); ++i) {
+        const auto &argument = service.arguments[i];
+        const auto field = fieldRule(argument.name, serviceType(argument.type));
+        rules += tail(i).substr(1) + " ::= ";
+        rules += argument.required ? field : '(' + field + ")?";
+        rules += tail(i + 1) + '\n';
+    }
+    return "\"{\" ws (" + first + (required ? ")" : ")?") + " ws \"}\"";
 }
 
 template <class Ids, class Serialize>
@@ -167,6 +223,31 @@ Value argument(json_object *value) {
     throw InvalidAction{};
 }
 
+Value serviceArgument(json_object *value) {
+    if (json_object_is_type(value, json_type_boolean))
+        return json_object_get_boolean(value) != 0;
+    if (json_object_is_type(value, json_type_int))
+        return intValue(value);
+    auto text = stringValue(value);
+    if (!validName(text))
+        throw InvalidAction{};
+    return text;
+}
+
+ServiceAction parseService(Object &object) {
+    auto id = stringValue(object.field("id"));
+    auto *arguments = object.field("arguments");
+    if (!validName(id) || !json_object_is_type(arguments, json_type_object))
+        throw InvalidAction{};
+    ServiceAction action{std::move(id), {}};
+    json_object_object_foreach(arguments, name, value) {
+        if (!validName(name))
+            throw InvalidAction{};
+        action.arguments.emplace(name, serviceArgument(value));
+    }
+    return action;
+}
+
 template <class Read> auto arrayValues(json_object *value, Read read) {
     if (!json_object_is_type(value, json_type_array))
         throw InvalidAction{};
@@ -236,6 +317,8 @@ ClarifyAction parseClarify(Object &object) {
 
 NluAction readAction(Object &object) {
     const auto action = stringValue(object.field("action"));
+    if (action == "service")
+        return parseService(object);
     if (action == "device")
         return DeviceOperationAction{
             integerValue(object.field("device_id")),
@@ -278,9 +361,22 @@ NluAction readAction(Object &object) {
     throw InvalidAction{};
 }
 
+ActionList parseActions(std::string_view output) {
+    const auto root = actions::detail::parseActionJson(output);
+    if (!root)
+        throw InvalidAction{};
+    return arrayValues(root.get(), [](auto *value) {
+        Object object(value);
+        auto action = readAction(object);
+        object.finish();
+        return action;
+    });
+}
+
 } // namespace
 
-std::string buildGrammar(const HomeContextSnapshot &context) {
+std::string buildGrammar(const HomeContextSnapshot &context,
+                         const actions::ActionCatalog &services) {
     std::set<DeviceId> devices;
     std::set<std::string_view> rooms, abilities, operations;
     for (const auto &room : context.rooms)
@@ -374,6 +470,21 @@ purpose ::= "\"operation\"" | "\"read\"" | "\"assign\"" | "\"add_device\"" | "\"
                                     fields);
     }
 
+    std::string service_rules;
+    std::size_t service_index = 0;
+    for (const auto &service : services.entries()) {
+        const auto rule = "service-" + std::to_string(service_index++);
+        grammar += " | " + rule;
+        const auto arguments = serviceArguments(service_rules, service, rule);
+        service_rules += rule + " ::= " +
+                         actionRule(
+                             "service",
+                             fieldRule("id", literal(jsonString(service.id))) +
+                                 fieldRule("arguments", arguments)) +
+                         '\n';
+    }
+    grammar += '\n' + service_rules;
+
     std::string clarify =
         fieldRule("kind", "kind") + fieldRule("purpose", "purpose");
     const auto optional = [&](std::string_view name, std::string_view rule) {
@@ -394,7 +505,7 @@ purpose ::= "\"operation\"" | "\"read\"" | "\"assign\"" | "\"add_device\"" | "\"
     optional("name", "text");
     optional("brightness_delta", "integer");
     optional("group", "boolean");
-    grammar += "\nclarify ::= " + actionRule("clarify", clarify);
+    grammar += "clarify ::= " + actionRule("clarify", clarify);
     grammar +=
         "\nreject ::= " + actionRule("reject", fieldRule("reason", "text")) +
         '\n';
@@ -443,6 +554,30 @@ std::string topologyJson(const HomeContextSnapshot &context) {
            "]; Devices [id,name,room,abilities]=[" + devices + ']';
 }
 
+std::string serviceCatalogJson(const actions::ActionCatalog &services) {
+    if (services.entries().empty())
+        return {};
+    std::string catalog;
+    for (const auto &service : services.entries()) {
+        std::string examples, arguments;
+        for (const auto &example : service.examples)
+            appendItem(examples, promptString(example));
+        for (const auto &argument : service.arguments)
+            appendItem(arguments,
+                       '[' + promptString(argument.name) + ',' +
+                           promptString(serviceType(argument.type)) + ',' +
+                           (argument.required ? "true" : "false") + ']');
+        appendItem(catalog,
+                   '[' + promptString(service.id) + ',' +
+                       promptString(service.description) + ",[" + examples +
+                       "],[" + arguments + "]]");
+    }
+    return "\nUse service as {\"action\":\"service\",\"id\":\"...\","
+           "\"arguments\":{...}}. For a service without arguments use {}. "
+           "text means a JSON string.\n"
+           "Services [id,description,examples,arguments [name,type,required]]=[" +
+           catalog + ']';
+}
 std::string stateJson(const HomeContextSnapshot &context) {
     std::string devices;
     for (const auto &device : context.devices) {
@@ -469,31 +604,26 @@ std::string stateJson(const HomeContextSnapshot &context) {
 
 ActionList decodeActions(std::string_view output) {
     try {
-        if (output.empty() ||
-            output.size() >
-                static_cast<std::size_t>(std::numeric_limits<int>::max()))
-            throw InvalidAction{};
-        const std::unique_ptr<json_tokener, decltype(&json_tokener_free)>
-            parser(json_tokener_new(), json_tokener_free);
-        if (!parser)
-            throw std::bad_alloc();
-        json_tokener_set_flags(parser.get(), JSON_TOKENER_STRICT |
-                                                 JSON_TOKENER_VALIDATE_UTF8);
-        const Json root(json_tokener_parse_ex(parser.get(), output.data(),
-                                              static_cast<int>(output.size())),
-                        json_object_put);
-        if (json_tokener_get_error(parser.get()) != json_tokener_success ||
-            json_tokener_get_parse_end(parser.get()) != output.size())
-            throw InvalidAction{};
-        return arrayValues(root.get(), [](auto *value) {
-            Object object(value);
-            auto action = readAction(object);
-            object.finish();
-            return action;
-        });
+        return parseActions(output);
     } catch (const InvalidAction &) {
         return reject("Не удалось получить полный план действий.");
     }
 }
 
 } // namespace smart_home::nlu::detail
+
+namespace smart_home::nlu {
+
+std::vector<NluAction> decodeActionPlan(std::string_view json) {
+    try {
+        auto plan = detail::parseActions(json);
+        if (!plan.empty() &&
+            std::none_of(plan.begin(), plan.end(), detail::isDialogueAction))
+            return plan;
+    } catch (const detail::InvalidAction &) {
+        // Both entry points use the same format checks.
+    }
+    throw std::invalid_argument("Invalid NLU action plan JSON.");
+}
+
+} // namespace smart_home::nlu

@@ -61,10 +61,9 @@ nlu::HomeContextSnapshot DeviceController::homeContext() {
     return snapshot;
 }
 
-std::string DeviceController::executePlan(
-    const std::vector<nlu::NluAction> &actions,
-    const std::function<void(nlu::AmbiguityPolicy)> &set_policy,
-    cli::ICliOutputSink &output) {
+std::string DeviceController::runVoiceBatch(
+    const std::vector<nlu::NluAction> &actions, cli::ICliOutputSink &output,
+    const std::function<void(const ApplyHomeAction &)> &execute) {
     Effects effects;
     for (const auto &action : actions) {
         if (const auto *device =
@@ -130,76 +129,69 @@ std::string DeviceController::executePlan(
                              "Voice device command failed.", {id, op});
             }
         };
-        for (const auto &action : actions) {
-            try {
-                std::visit(
-                    Overload{
-                        [&](const nlu::DeviceOperationAction &a) {
-                            operate(a.device_id, a.operation_id, a.arguments);
-                        },
-                        [&](const nlu::GroupOperationAction &a) {
-                            const auto targets = matchingDevices(
-                                store_.graph(), a.room_id, {}, a.ability_id);
-                            if (targets.empty())
-                                append("Нет подходящих устройств.");
-                            for (const auto &target : targets)
-                                operate(target.device.id, a.operation_id,
-                                        a.arguments);
-                        },
-                        [&](const nlu::ReadStatusAction &a) {
-                            const auto targets =
-                                matchingDevices(store_.graph(), a.room_id,
-                                                a.device_id, a.ability_id);
-                            if (targets.empty())
-                                append("Нет подходящих устройств.");
-                            for (const auto &target : targets)
-                                for (const auto &ability : target.ability_ids)
-                                    if (a.ability_id.empty() ||
-                                        ability == a.ability_id)
-                                        operate(target.device.id,
-                                                ability + ".get", {});
-                        },
-                        [&](const nlu::SystemAction &a) {
-                            if (a.kind == nlu::SystemAction::Kind::Scan)
-                                scan(std::nullopt);
-                            // Save is submitted once with the final state of
-                            // the whole turn.
-                        },
-                        [&](const nlu::SetAmbiguityPolicyAction &a) {
-                            set_policy(a.policy);
-                            append("Правило уточнения установлено.");
-                        },
-                        [&](const nlu::AddOrUpdateRoomAction &a) {
-                            store_.graph().addRoom({a.room_id, a.name});
-                            append("Комната " + a.name + " готова.");
-                        },
-                        [&](const nlu::AssignDeviceRoomAction &a) {
-                            const auto room = store_.graph().getRoom(a.room_id);
-                            store_.graph().assignDeviceToRoom(a.device_id,
-                                                              a.room_id);
-                            append("Назначена комната " +
-                                   (room ? room->name : a.room_id) + ".");
-                        },
-                        [&](const nlu::AddDeviceRequestAction &a) {
-                            scan(a.preferred_room_id);
-                        },
-                        [](const nlu::ClarifyAction &) {},
-                        [](const nlu::RejectAction &) {}},
-                    action);
-            } catch (const std::exception &) {
-                append("Не удалось выполнить действие.");
-                logging::log(logging::Level::Warn, "Runtime",
-                             "Voice action failed.");
-            }
-        }
+        execute([&](const nlu::NluAction &action) {
+            reply.clear();
+            std::visit(
+                Overload{
+                    [&](const nlu::DeviceOperationAction &a) {
+                        operate(a.device_id, a.operation_id, a.arguments);
+                    },
+                    [&](const nlu::GroupOperationAction &a) {
+                        const auto targets = matchingDevices(
+                            store_.graph(), a.room_id, {}, a.ability_id);
+                        if (targets.empty())
+                            append("Нет подходящих устройств.");
+                        for (const auto &target : targets)
+                            operate(target.device.id, a.operation_id,
+                                    a.arguments);
+                    },
+                    [&](const nlu::ReadStatusAction &a) {
+                        const auto targets =
+                            matchingDevices(store_.graph(), a.room_id,
+                                            a.device_id, a.ability_id);
+                        if (targets.empty())
+                            append("Нет подходящих устройств.");
+                        for (const auto &target : targets)
+                            for (const auto &ability : target.ability_ids)
+                                if (a.ability_id.empty() ||
+                                    ability == a.ability_id)
+                                    operate(target.device.id, ability + ".get",
+                                            {});
+                    },
+                    [&](const nlu::SystemAction &a) {
+                        if (a.kind == nlu::SystemAction::Kind::Scan)
+                            scan(std::nullopt);
+                        // Save is submitted once with the final state of
+                        // the whole turn.
+                    },
+                    [&](const nlu::AddOrUpdateRoomAction &a) {
+                        store_.graph().addRoom({a.room_id, a.name});
+                        append("Комната " + a.name + " готова.");
+                    },
+                    [&](const nlu::AssignDeviceRoomAction &a) {
+                        const auto room = store_.graph().getRoom(a.room_id);
+                        store_.graph().assignDeviceToRoom(a.device_id,
+                                                          a.room_id);
+                        append("Назначена комната " +
+                               (room ? room->name : a.room_id) + ".");
+                    },
+                    [&](const nlu::AddDeviceRequestAction &a) {
+                        scan(a.preferred_room_id);
+                    },
+                    [](const auto &) {
+                        throw std::invalid_argument("Expected a home action.");
+                    }},
+                action);
+            return std::move(reply);
+        });
     });
     if (status == SaveStatus::Busy)
         return "Очередь сохранения заполнена. Повторите запрос позже.";
     if (status == SaveStatus::Queued)
-        append("Сохранение запрошено.");
+        return "Сохранение запрошено.";
     if (status == SaveStatus::Failed)
-        append(
-            "Не удалось подготовить сохранение. Изменения остались в памяти.");
-    return reply.empty() ? "Нет действий для выполнения." : reply;
+        return "Не удалось подготовить сохранение. Изменения остались в "
+               "памяти.";
+    return {};
 }
 } // namespace smart_home::runtime

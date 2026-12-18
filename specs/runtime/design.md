@@ -95,6 +95,8 @@ Logging использует существующий механизм разр�
 | `RuntimeConfig` (`src/RuntimeConfig.*`) | Разбор и валидация CLI, окружения и `--voice-config` до открытия ресурсов |
 | `RuntimeStore` (`src/RuntimeStore.*`) | `StateLock`, RAM-каталог, `SQLiteDeviceStorage`, `DeviceStateStore`, `LadybugOntologyStorage`, `SaveWorker` |
 | `DeviceController` (`src/DeviceController.*`) | `DeviceManager`, `DiscoveryService`, `CommandDispatcher`, `NluAction`, `HomeContextSnapshot`, ревизии |
+| `ActionSettings` (`src/ActionSettings.*`) | Реестр функций и сценарии в настройках голосового режима, живут дольше исполнителя |
+| `ActionPlanExecutor` (`src/ActionPlanExecutor.*`) | Принадлежит оркестратору, владеет потоком сервисов, очередью и таймером ответа |
 | `RussianReplyFormatter` (`src/RussianReplyFormatter.*`) | Чистая кириллица для TTS: вербализация чисел и нормализация латиницы |
 | `VoiceOrchestrator` (`src/VoiceOrchestrator.*`) | Подписка на события `VoicePipeline`, `PendingClarification`, `completeTurn()`, деградация при сбое |
 | `VoiceRuntimeStack` (`src/VoiceRuntimeStack.*`) | Опциональный RAII-владелец `AlsaCapture`, `AlsaPlayback`, `OWW`, `STT`, `NLU`, `TTS`, `VoicePipeline` |
@@ -407,7 +409,7 @@ flowchart LR
 - `RuntimeConfig` разбирает CLI, переменные окружения и файл `--voice-config`
   (`key=value` в UTF-8 с комментариями `#`, приоритет `CLI > env > file > defaults`).
   Активация голосового стека происходит, только если задан `--voice-config` или
-  хотя бы один голосовой параметр (путь к модели/устройству); при сборке с
+  хотя бы один голосовой параметр, включая `--actions-config`; при сборке с
   `SMART_HOME_BUILD_VOICE=OFF` наличие голосовых параметров отклоняется с кодом `2`.
 - `VoiceRuntimeStack` (компилируется только при `SMART_HOME_HAS_VOICE=1`)
   владеет в порядке RAII: `AlsaAudioCapture`, `AlsaAudioPlayback`,
@@ -423,11 +425,12 @@ sequenceDiagram
     participant VP as VoicePipeline (Workers)
     participant EB as Reactor + EventBus (Main)
     participant VO as VoiceOrchestrator
+    participant EX as ActionPlanExecutor
     participant DC as DeviceController + RuntimeStore
     participant RF as RussianReplyFormatter
 
-    VP->>EB: VoiceTurnCompletedEvent(turn_id, nlu_result)
-    EB->>VO: onTurnCompleted(event)
+    VP->>EB: VoiceTurnCompletedEvent(turn_id, nlu_result, response_deadline)
+    EB->>VO: onTurn(event)
     alt ClarifyAction
         VO->>RF: formatRussianReply(question)
         VO->>VP: setPendingClarification(pending)
@@ -438,14 +441,24 @@ sequenceDiagram
         VO->>VP: completeTurn(turn_id, cyrillic_reason, false)
     else План действий
         VO->>VP: setPendingClarification(nullopt)
-        VO->>DC: executePlan(actions)
+        VO->>EX: execute(event, set_policy)
+        EX->>EX: Раскрыть и проверить сценарии
+        EX->>DC: runVoiceBatch(plan, output, execute)
+        opt Резерв получен или не нужен
+            DC->>EX: execute(apply)
+            EX->>EX: Вызвать apply для дома, поставить сервисы в очередь
+        end
         opt Изменились значения или топология
             DC->>EB: HomeChangedEvent
             EB->>VO: синхронное уведомление
             VO->>DC: homeContext()
             VO->>VP: updateHomeContext(snapshot)
         end
-        DC-->>VO: текст результата
+        DC-->>EX: статус сохранения
+        opt Есть сервисы
+            EB-->>EX: результаты рабочего потока или таймер хода
+        end
+        EX-->>VO: реплики по порядку шагов и статус сохранения
         opt Конвейер в состоянии ProcessingTurn
             VO->>RF: formatRussianReply(reply)
             VO->>VP: completeTurn(turn_id, cyrillic_reply, false)
@@ -453,7 +466,7 @@ sequenceDiagram
     end
 ```
 
-| Вариант `NluAction` | Исполнение в `DeviceController` / `VoiceOrchestrator` | Влияние на `SaveWorker` и ревизии |
+| Вариант `NluAction` | Исполнение в runtime | Влияние на `SaveWorker` и ревизии |
 |---|---|---|
 | `DeviceOperationAction` | `dispatcher.execute({device_id, operation_id, arguments})` | Запись резервирует 1 общий слот; при изменении значений `++state_revision` |
 | `GroupOperationAction` | Выборка устройств области с `ability_id` по возрастанию `DeviceId`, независимое выполнение по целям | То же; частичный успех сохраняет фактическое состояние |
@@ -464,6 +477,7 @@ sequenceDiagram
 | `AddOrUpdateRoomAction` | `graph.addRoom({room_id, name})` | `++topology_revision` и 1 общий снимок |
 | `AssignDeviceRoomAction` | `graph.assignDeviceToRoom(device_id, room_id)` | `++topology_revision` и 1 общий снимок |
 | `AddDeviceRequestAction` | `discovery.scanOnce()`; новым устройствам назначается `preferred_room_id` (или комната по умолчанию). `preferred_name` в 1-й итерации не переименовывает запись инвентаря (`ST-010`/`DM-007`) | При изменениях `++topology_revision` и 1 общий снимок |
+| `ServiceAction` | Раскрытие сценария либо фоновый вызов зарегистрированного обработчика | Слот и ревизии зависят только от операций дома внутри плана |
 | `ClarifyAction` | Без мутаций; `setPendingClarification(pending)` до `completeTurn(turn_id, reply, true)` | Без слота `SaveWorker` |
 | `RejectAction` | Без мутаций; `setPendingClarification(nullopt)` и `completeTurn(turn_id, reason, false)` | Без слота `SaveWorker` |
 
@@ -518,7 +532,7 @@ NLU проверяет доступность выбранной цели по �
 явно. `VoiceOrchestrator` сохраняет обработку вопроса, отказа, ошибок и
 публикацию контекста. Оркестратор передаёт исполнимый план новому исполнителю
 и единолично завершает ход. `DeviceController` предоставляет границу одного
-`runBatch` с заимствованным контекстом операций дома. Не запускать отдельный
+`runVoiceBatch` с заимствованным контекстом операций дома. Не запускать отдельный
 `runBatch` на каждую цель и не удерживать резерв до сетевого ответа.
 
 Все разделы файла настроек необязательны. Пример рассчитан на дом с лампами
@@ -558,7 +572,8 @@ NLU проверяет доступность выбранной цели по �
 событие хода, контроллер или голосовой стек. Результаты передаются через
 `Reactor::post(bus, event)`. Таймер принадлежит текущему ходу. Для срока
 использовать `steady_clock` и фактическую границу из `VoiceTurnCompletedEvent`.
-Пример резерва времени для ответа — 100 мс или четверть короткого бюджета.
+Резерв на возврат ответа равен меньшему из 100 мс и четверти оставшегося
+времени. Очередь рассчитана на 32 вызова в пределах одного хода.
 Завершение, новый ход, голосовая ошибка и остановка делают старую доставку
 недействительной. Синхронная публикация `HomeChangedEvent` может остановить
 голос прямо из `runBatch`. Проверять активность перед завершением и

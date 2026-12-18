@@ -6,8 +6,19 @@ namespace smart_home::runtime {
 VoiceOrchestrator::VoiceOrchestrator(voice::VoicePipeline &pipeline,
                                      DeviceController &devices,
                                      events::EventBus &bus,
-                                     cli::ICliOutputSink &output)
+                                     cli::ICliOutputSink &output,
+                                     events::Reactor &reactor,
+                                     const ActionSettings &settings)
     : pipeline_(pipeline), devices_(devices), output_(output),
+      executor_(settings, devices, reactor, bus, output,
+                [this](std::uint64_t id, std::string reply) {
+                    if (pipeline_.state() != voice::VoiceState::ProcessingTurn)
+                        return;
+                    auto spoken = formatRussianReply(reply);
+                    if (spoken.empty() && !reply.empty())
+                        spoken = "Запрос отклонён.";
+                    pipeline_.completeTurn(id, std::move(spoken));
+                }),
       turn_(bus.subscribe<voice::VoiceTurnCompletedEvent>(
           [this](const auto &e) { onTurn(e); })),
       timeout_(bus.subscribe<voice::VoiceClarifyTimedOutEvent>(
@@ -35,7 +46,9 @@ void VoiceOrchestrator::start() {
 }
 
 void VoiceOrchestrator::stop() noexcept {
+    executor_.cancel();
     pipeline_.stop();
+    executor_.stop();
     turn_.cancel();
     timeout_.cancel();
     error_.cancel();
@@ -53,8 +66,12 @@ void VoiceOrchestrator::onError(const voice::VoiceErrorEvent &event) {
 }
 
 void VoiceOrchestrator::onTurn(const voice::VoiceTurnCompletedEvent &event) {
-    if (pipeline_.state() != voice::VoiceState::ProcessingTurn)
+    if (pipeline_.state() != voice::VoiceState::ProcessingTurn ||
+        event.turn_id <= last_turn_ ||
+        std::chrono::steady_clock::now() >= event.response_deadline)
         return;
+    last_turn_ = event.turn_id;
+    executor_.cancel();
     question_turn_.reset();
     const auto &actions = event.nlu_result.actions;
     if (actions.size() == 1) {
@@ -69,30 +86,27 @@ void VoiceOrchestrator::onTurn(const voice::VoiceTurnCompletedEvent &event) {
             return;
         }
     }
-    std::string reply;
     pipeline_.setPendingClarification(std::nullopt);
     if (actions.size() == 1 &&
         std::holds_alternative<nlu::RejectAction>(actions.front())) {
-        reply = std::get<nlu::RejectAction>(actions.front()).reason;
-    } else {
-        try {
-            reply = devices_.executePlan(
-                actions,
-                [this](nlu::AmbiguityPolicy policy) {
-                    pipeline_.setAmbiguityPolicy(policy);
-                },
-                output_);
-        } catch (const std::exception &) {
-            logging::log(logging::Level::Warn, "Runtime",
-                         "Voice plan could not be completed.");
-            reply = "Не удалось выполнить запрос.";
-        }
-    }
-    // A synchronous HomeChangedEvent can stop voice while the plan is running.
-    if (pipeline_.state() != voice::VoiceState::ProcessingTurn)
+        auto reason = formatRussianReply(
+            std::get<nlu::RejectAction>(actions.front()).reason);
+        pipeline_.completeTurn(event.turn_id, reason.empty()
+                                                  ? "Запрос отклонён."
+                                                  : std::move(reason));
         return;
-    auto spoken = formatRussianReply(reply);
-    pipeline_.completeTurn(event.turn_id, spoken.empty() ? "Запрос отклонён."
-                                                         : std::move(spoken));
+    }
+    try {
+        executor_.execute(event, [this](nlu::AmbiguityPolicy policy) {
+            pipeline_.setAmbiguityPolicy(policy);
+        });
+    } catch (const std::exception &) {
+        executor_.cancel();
+        logging::log(logging::Level::Warn, "Runtime",
+                     "Voice plan could not be completed.");
+        if (pipeline_.state() == voice::VoiceState::ProcessingTurn)
+            pipeline_.completeTurn(event.turn_id,
+                                   "Не удалось выполнить запрос.");
+    }
 }
 } // namespace smart_home::runtime

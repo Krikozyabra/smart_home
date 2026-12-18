@@ -1,6 +1,7 @@
 #include "nlu/CascadeNluEngine.h"
 
 #include "Clarification.h"
+#include "ServiceExamples.h"
 #include "Testing.h"
 #include "logging/Logging.h"
 
@@ -21,13 +22,19 @@ class CascadeNluEngine::Impl {
     explicit Impl(const NluConfig &config)
         : threshold(config.fast_path_threshold),
           margin(config.fast_path_margin), policy(config.ambiguity_policy),
-          fast(std::make_unique<Stage1FastRouter>(config)), fallback(config) {}
+          services(config.service_actions),
+          examples(indexServiceExamples(services)),
+          fast(std::make_unique<Stage1FastRouter>(config)),
+          fallback(config, services) {}
 
     Impl(const NluConfig &config, NluTestAccess::Classifier classifier,
          FallbackTestHooks hooks)
         : threshold(config.fast_path_threshold),
           margin(config.fast_path_margin), policy(config.ambiguity_policy),
-          test_classifier(std::move(classifier)), fallback(std::move(hooks)) {}
+          services(config.service_actions),
+          examples(indexServiceExamples(services)),
+          test_classifier(std::move(classifier)),
+          fallback(std::move(hooks), services) {}
 
     std::pair<NluStage, ActionList>
     route(const RussianText &text, const HomeContextSnapshot &context,
@@ -37,6 +44,13 @@ class CascadeNluEngine::Impl {
         if (pending) {
             if (auto actions = resolveAnswer(text, *pending, context))
                 return {NluStage::Clarification, std::move(*actions)};
+        }
+        if (!examples.empty() &&
+            text.source.find('\0') == std::string_view::npos) {
+            const auto match = examples.find(text.normalized());
+            if (match != examples.end())
+                return {NluStage::FastRouter,
+                        ActionList{ServiceAction{match->second->id, {}}}};
         }
         if (!requiresFallback(text)) {
             const auto prediction =
@@ -61,7 +75,7 @@ class CascadeNluEngine::Impl {
                 actions =
                     applyPolicy(std::move(clarify->pending), context, policy);
         }
-        actions = validateActions(std::move(actions), context);
+        actions = validateActions(std::move(actions), context, services);
         if (actions.size() == 1) {
             if (auto *clarify = std::get_if<ClarifyAction>(&actions.front()))
                 clarify->pending.clarification_id = next_clarification++;
@@ -75,6 +89,8 @@ class CascadeNluEngine::Impl {
 
   private:
     std::uint64_t next_clarification = 1;
+    const actions::ActionCatalog services;
+    const ServiceExamples examples;
     std::unique_ptr<Stage1FastRouter> fast;
     NluTestAccess::Classifier test_classifier;
     Stage2LlamaFallback fallback;

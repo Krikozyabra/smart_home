@@ -3,9 +3,11 @@
 #include "RussianTextNorm.h"
 #include "drivers/CapabilityCatalog.h"
 #include "logging/Logging.h"
+#include "nlu/ActionPlan.h"
 
 #include <algorithm>
 #include <set>
+#include <type_traits>
 #include <utility>
 
 namespace smart_home::nlu::detail {
@@ -130,6 +132,32 @@ const char *invalidReason(const ClarifyAction &action,
 const char *invalidReason(const RejectAction &action,
                           const HomeContextSnapshot &) {
     return validName(action.reason) ? nullptr : "Запрос не удалось разобрать.";
+}
+
+const char *planError(const ActionList &plan,
+                      const HomeContextSnapshot &context,
+                      const actions::ActionCatalog &services,
+                      bool executable_only) {
+    if (plan.empty())
+        return "Не удалось определить действие.";
+    for (const auto &action : plan) {
+        if ((executable_only || plan.size() > 1) && isDialogueAction(action))
+            return "Не удалось разобрать все действия запроса.";
+        const auto *reason = std::visit(
+            [&](const auto &item) -> const char * {
+                if constexpr (std::is_same_v<std::decay_t<decltype(item)>,
+                                             ServiceAction>)
+                    return services.accepts(item)
+                               ? nullptr
+                               : "Сервис или его параметры недоступны.";
+                else
+                    return invalidReason(item, context);
+            },
+            action);
+        if (reason)
+            return reason;
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -288,25 +316,30 @@ ActionList reject(std::string reason) {
     return {RejectAction{std::move(reason)}};
 }
 
+bool isDialogueAction(const NluAction &action) {
+    return std::holds_alternative<ClarifyAction>(action) ||
+           std::holds_alternative<RejectAction>(action);
+}
+
 ActionList validateActions(ActionList actions,
-                           const HomeContextSnapshot &context) {
-    if (actions.empty())
-        return reject("Не удалось определить действие.");
-    for (const auto &action : actions) {
-        if (actions.size() > 1 &&
-            (std::holds_alternative<ClarifyAction>(action) ||
-             std::holds_alternative<RejectAction>(action)))
-            return reject("Не удалось разобрать все действия запроса.");
-        const auto *reason = std::visit(
-            [&](const auto &item) { return invalidReason(item, context); },
-            action);
-        if (reason) {
-            logging::log(logging::Level::Debug, "nlu",
-                         "Rejected an invalid action plan.");
-            return reject(reason);
-        }
+                           const HomeContextSnapshot &context,
+                           const actions::ActionCatalog &services) {
+    if (const auto *reason = planError(actions, context, services, false)) {
+        logging::log(logging::Level::Debug, "nlu",
+                     "Rejected an invalid action plan.");
+        return reject(reason);
     }
     return actions;
 }
 
 } // namespace smart_home::nlu::detail
+
+namespace smart_home::nlu {
+
+bool validActionPlan(const std::vector<NluAction> &plan,
+                     const HomeContextSnapshot &home,
+                     const actions::ActionCatalog &services) {
+    return detail::planError(plan, home, services, true) == nullptr;
+}
+
+} // namespace smart_home::nlu

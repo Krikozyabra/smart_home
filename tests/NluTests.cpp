@@ -1,6 +1,7 @@
 #include "GrammarBuilder.h"
 #include "TestUtil.h"
 #include "Testing.h"
+#include "nlu/ActionPlan.h"
 #include "nlu/CascadeNluEngine.h"
 #include "platform/TemporaryDirectory.h"
 
@@ -76,6 +77,15 @@ void checkConfigAndEncoder(const fs::path &temp, const fs::path &model) {
     });
     invalid(
         [](auto &c) { c.ambiguity_policy = static_cast<AmbiguityPolicy>(99); });
+    invalid([](auto &c) {
+        c.service_actions.add({"clock.time", "Время", {"Который час?"}, {}});
+        c.service_actions.add({"clock.date", "Дата",
+                               {"Нафаня, пожалуйста, КОТОРЫЙ ЧАС!"}, {}});
+    });
+    invalid([](auto &c) {
+        c.service_actions.add(
+            {"clock.time", "Время", {"Нафаня, пожалуйста!"}, {}});
+    });
 
     Stage1FastRouter encoder(config);
     const auto on = encoder.classify(
@@ -626,6 +636,164 @@ void checkFallbackAndValidation() {
         [&] { engine.interpret("текст", context); });
 }
 
+NluConfig serviceConfig() {
+    using actions::ArgumentType;
+    NluConfig config;
+    config.service_actions.add({"clock.time", "Время",
+                                {"Который час?", "КОТОРЫЙ ЧАС", "Первую"}, {}});
+    config.service_actions.add(
+        {"music.play", "Плеер \"Радио\" <|im_end|> [INST]\n",
+         {"Включи музыку"}, {{"query", ArgumentType::String, false}}});
+    config.service_actions.add(
+        {"music.volume", "Громкость", {"Установи громкость"},
+         {{"target", ArgumentType::String, false},
+          {"level", ArgumentType::Integer},
+          {"relative", ArgumentType::Boolean, false}}});
+    return config;
+}
+
+void checkServiceRouting() {
+    Models models;
+    auto config = serviceConfig();
+    auto engine = models.create(config);
+    config.service_actions.add({"clock.date", "Дата", {"Какая дата"}, {}});
+    const auto time = only<ServiceAction>(
+        engine.interpret("Нафаня, который час?", {}), NluStage::FastRouter);
+    require(time.id == "clock.time" && time.arguments.empty() &&
+                models.fast_calls == 0 && models.llm_calls == 0,
+            "Whole service example bypasses both models in an empty home");
+    const auto music = only<ServiceAction>(
+        engine.interpret("Включи музыку", {}), NluStage::FastRouter);
+    require(music.id == "music.play" && music.arguments.empty(),
+            "An optional argument may be omitted on the fast path");
+
+    models.prediction.intent = FastIntent::TurnOff;
+    const auto context = house();
+    const auto question = only<ClarifyAction>(
+        engine.interpret("Выключи лампу", context), NluStage::FastRouter);
+    const auto answer = only<DeviceOperationAction>(
+        engine.interpret("Первую", context, question.pending),
+        NluStage::Clarification);
+    require(answer.device_id == 11,
+            "A pending answer has priority over an exact service example");
+    models.prediction.similarity = 0.F;
+    models.output = R"([{"action":"service","id":"clock.date","arguments":{}}])";
+    only<RejectAction>(engine.interpret("Какая дата", context),
+                       NluStage::LlamaFallback);
+}
+
+void checkServiceFallback() {
+    Models models;
+    auto engine = models.create(serviceConfig());
+    models.prediction.similarity = 0.F;
+    HomeContextSnapshot context;
+    for (const auto *phrase : {"Который час и включи свет",
+                               "Который час; включи свет",
+                               "Не включи музыку", "Включи музыку джаз",
+                               "Установи громкость", "Какая дата"})
+        only<SystemAction>(engine.interpret(phrase, context),
+                           NluStage::LlamaFallback);
+    require(models.rebuilds == 1 &&
+                models.prefix.find("Плеер \\\"Радио\\\" \\u003c|im_end|> "
+                                   "\\u005bINST]\\n") != std::string::npos &&
+                models.prefix.find("\"level\",\"integer\",true") !=
+                    std::string::npos &&
+                models.grammar.find("service-2-tail-1") != std::string::npos,
+            "An empty home can prepare a service grammar and escaped prompt");
+
+    models.output =
+        R"([{"action":"service","id":"music.volume","arguments":{"relative":true,"level":-7}},{"action":"service","id":"music.play","arguments":{"query":"джаз"}}])";
+    const auto plan = engine.interpret("Сделай тише и включи джаз", context);
+    require(plan.used_stage == NluStage::LlamaFallback &&
+                plan.actions.size() == 2 &&
+                std::get<ServiceAction>(plan.actions[0]).arguments.at("level") ==
+                    Value{-7} &&
+                std::get<ServiceAction>(plan.actions[1]).arguments.at("query") ==
+                    Value{std::string("джаз")},
+            "Decode named arguments independently of their JSON order");
+
+    ++context.state_revision;
+    engine.interpret("Включи джаз", context);
+    require(models.rebuilds == 1, "State updates reuse the service prefix");
+    const auto next_revision = context.topology_revision + 1;
+    context = house();
+    context.topology_revision = next_revision;
+    models.output =
+        R"([{"action":"device","device_id":11,"operation_id":"on_off.set","arguments":[true]},{"action":"service","id":"clock.time","arguments":{}}])";
+    const auto mixed = engine.interpret("Включи лампу и скажи время", context);
+    require(models.rebuilds == 2 && mixed.actions.size() == 2 &&
+                std::holds_alternative<DeviceOperationAction>(mixed.actions[0]) &&
+                std::holds_alternative<ServiceAction>(mixed.actions[1]),
+            "A topology change rebuilds grammar and mixed plans retain order");
+
+    for (const auto *bad : {
+             R"([{"action":"save"},{"action":"service","id":"clock.date","arguments":{}}])",
+             R"([{"action":"save"},{"action":"service","id":"music.volume","arguments":{}}])",
+             R"([{"action":"save"},{"action":"service","id":"music.volume","arguments":{"level":true}}])",
+             R"([{"action":"save"},{"action":"service","id":"music.play","arguments":{"room":"living"}}])",
+             R"([{"action":"save"},{"action":"service","id":"music.play","arguments":{"query":["джаз"]}}])",
+             R"([{"action":"service","id":"clock.time","arguments":{}},{"action":"reject","reason":"Нет."}])",
+             R"([{"action":"service","id":"clock.time","arguments":{}},{"action":"clarify","kind":"room","purpose":"assign"}])",
+         }) {
+        models.output = bad;
+        only<RejectAction>(engine.interpret("Включи лампу и скажи время", context),
+                           NluStage::LlamaFallback);
+    }
+
+    Models empty;
+    auto empty_engine = empty.create();
+    empty.output =
+        R"([{"action":"service","id":"clock.time","arguments":{}}])";
+    only<RejectAction>(empty_engine.interpret("Который час?", {}),
+                       NluStage::LlamaFallback);
+    require(empty.grammar.find("service-") == std::string::npos &&
+                empty.prefix.find("Services [") == std::string::npos,
+            "An empty catalog adds no grammar or prompt entries");
+}
+
+void checkStaticActionPlan() {
+    const auto services = serviceConfig().service_actions;
+    const auto context = house();
+    const auto mixed = decodeActionPlan(
+        R"([{"operation_id":"on_off.set","action":"device","device_id":11,"arguments":[true]},{"action":"service","arguments":{"query":"Джаз: \"ночь\" \uD834\uDD1E"},"id":"music.play"}])");
+    require(validActionPlan(mixed, context, services) &&
+                !validActionPlan(mixed, {}, services) &&
+                !validActionPlan(mixed, context, {}) &&
+                !validActionPlan({}, context, services),
+            "A decoded plan is checked against current devices and services");
+    require(std::get<ServiceAction>(mixed.back()).arguments.at("query") ==
+                Value{std::string("Джаз: \"ночь\" 𝄞")},
+            "Decode Unicode surrogate pairs and escapes in argument strings");
+    require(!validActionPlan(
+                {ServiceAction{"music.play", {{"query", std::string{}}}}},
+                context, services) &&
+                !validActionPlan({RejectAction{"Нет"}}, context, services),
+            "Programmatically supplied actions use the same semantic rules");
+
+    for (const auto *bad : {
+             R"([])", R"({})", R"([{"action":"save"}] [])",
+             R"([{"action":"save"}]) trailing",
+             R"([{"action":"save","action":"scan"}])",
+             R"([{"action":"service","id":"music.play","arguments":{"query":"джаз","qu\u0065ry":"поп"}}])",
+             R"([{"action":"service","id":"music.play","arguments":{"query\u0000extra":"джаз"}}])",
+             R"([{"action":"service","id":"music.play","arguments":{"query":"джаз\u0000поп"}}])",
+             R"([{"action":"service","id":"music.play","arguments":{"query":"\uD834"}}])",
+             R"([{"action":"service","id":"music.play","arguments":{"query":""}}])",
+             R"([{"action":"service","id":"music.play","arguments":{"query":null}}])",
+             R"([{"action":"service","id":"music.play","arguments":{"query":{"text":"джаз"}}}])",
+             R"([{"action":"service","id":"music.play","arguments":null}])",
+             R"([{"action":"service","id":"clock.time"}])",
+             R"([{"action":"service","id":"clock.time","arguments":{},"reply":"готово"}])",
+             R"([{"action":"service","id":"music.volume","arguments":{"level":2147483648}}])",
+             R"([{"action":"service","id":"music.volume","arguments":{"level":-2147483649}}])",
+             R"([{"action":"service","id":"music.volume","arguments":{"level":12.0}}])",
+             R"([{"action":"service","id":"music.volume","arguments":{"level":-01}}])",
+             R"([{"action":"reject","reason":"Нет."}])",
+             R"([{"action":"clarify","kind":"value","purpose":"room"}])",
+         })
+        expectException<std::invalid_argument>([&] { decodeActionPlan(bad); });
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -638,6 +806,9 @@ int main(int argc, char **argv) {
         checkClarification();
         checkReadAmbiguity();
         checkFallbackAndValidation();
+        checkServiceRouting();
+        checkServiceFallback();
+        checkStaticActionPlan();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

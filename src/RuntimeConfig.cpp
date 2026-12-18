@@ -41,6 +41,7 @@ constexpr Option zigbee_options[] = {
     {"mqtt-queue-count", "SMART_HOME_MQTT_QUEUE_COUNT"},
     {"mqtt-queue-bytes", "SMART_HOME_MQTT_QUEUE_BYTES"}};
 constexpr Option voice_options[] = {
+    {"actions-config", "SMART_HOME_ACTIONS_CONFIG"},
     {"oww-model", "SMART_HOME_OWW_MODEL"},
     {"oww-melspec", "SMART_HOME_OWW_MELSPEC"},
     {"oww-embedding", "SMART_HOME_OWW_EMBEDDING"},
@@ -232,6 +233,10 @@ VoiceSettings voiceSettings(const Options &options) {
         it != options.end())
         config.pipeline.wake_threshold =
             number<float>(it->second, "voice-wake-threshold");
+    std::optional<std::string> actions_path;
+    if (const auto it = options.find("actions-config"); it != options.end())
+        actions_path = it->second;
+    config.actions = loadActions(actions_path, config.nlu.service_actions);
     audio::validateConfig(config.capture);
     audio::validatePlaybackConfig(config.playback);
     const auto directory =

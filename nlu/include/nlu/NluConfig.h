@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include "actions/ActionCatalog.h"
+
 #include <string>
 
 namespace smart_home::nlu {
@@ -27,10 +29,11 @@ struct NluConfig {
     int max_output_tokens = 128; ///< Лимит генерации с запасом контекста 384.
     float temperature = 0.0F;    ///< Температура, [0, 2]. Ноль даёт greedy.
     AmbiguityPolicy ambiguity_policy = AmbiguityPolicy::Clarify;
+    actions::ActionCatalog service_actions{}; ///< Каталог, копируемый движком.
 };
 
 /**
- * @brief Проверяет параметры и доступность четырёх файлов до загрузки моделей.
+ * @brief Проверяет параметры, фразы сервисов и доступность файлов моделей.
  * @param config Настройки, действительные до возврата.
  * @throws std::invalid_argument Некорректное значение или файл пуст,
  * отсутствует либо недоступен для чтения.
