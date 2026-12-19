@@ -126,6 +126,7 @@ struct AlsaAudioCapture::Impl {
         std::copy(working_frame.begin(), working_frame.end(),
                   slot.samples.begin());
         slot.sequence = next_sequence;
+        slot.published_at = std::chrono::steady_clock::now();
         if (next_sequence == std::numeric_limits<std::uint64_t>::max())
             sequence_exhausted = true;
         else

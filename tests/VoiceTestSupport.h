@@ -1,8 +1,10 @@
 #pragma once
 
+#include "../voice/src/Testing.h"
 #include "TestUtil.h"
 #include "voice/VoicePipeline.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -10,6 +12,7 @@
 #include <initializer_list>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace voice_test {
 using namespace smart_home;
@@ -18,6 +21,18 @@ using namespace std::chrono_literals;
 
 constexpr std::int16_t Wake = -32000;
 constexpr char Fallback[] = u8"Я не рассл+ышал.";
+
+struct WindowClock {
+    using Clock = std::chrono::steady_clock;
+    std::atomic<int> ms{0};
+    Clock::time_point at(int offset) const {
+        return Clock::time_point{1s + std::chrono::milliseconds(offset)};
+    }
+    void attach(VoicePipeline &pipeline) {
+        smart_home::voice::detail::VoiceTestAccess::setWindowClock(
+            pipeline, [this] { return at(ms.load()); });
+    }
+};
 
 template <typename Value> class Observations {
   public:
@@ -64,9 +79,13 @@ class Capture final : public audio::IAudioCapture {
     }
     audio::AudioSnapshot snapshot() const override {
         std::lock_guard<std::mutex> lock(mutex_);
+        auto result = snapshot_;
+        for (const auto level : after_snapshot_)
+            appendLocked(1, level);
+        after_snapshot_.clear();
         ++reads_;
         changed_.notify_all();
-        return snapshot_;
+        return result;
     }
     void rethrowIfFailed() const override {
         if (failed)
@@ -77,9 +96,30 @@ class Capture final : public audio::IAudioCapture {
         for (auto level : levels)
             appendLocked(1, level);
     }
+    void addAfterNextSnapshot(std::initializer_list<std::int16_t> levels) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        after_snapshot_.assign(levels);
+    }
+    void addAt(std::chrono::steady_clock::time_point stamp,
+               std::initializer_list<std::int16_t> levels) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto level : levels) {
+            appendLocked(1, level);
+            snapshot_.frames.back().published_at = stamp;
+            stamp += 80ms;
+        }
+    }
     void repeat(std::size_t count, std::int16_t level) {
         std::lock_guard<std::mutex> lock(mutex_);
         appendLocked(count, level);
+    }
+    void addTransition(std::chrono::steady_clock::time_point stamp,
+                       std::size_t silent_samples, std::int16_t loud) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        appendLocked(1, loud);
+        auto &frame = snapshot_.frames.back();
+        frame.published_at = stamp;
+        std::fill_n(frame.samples.begin(), silent_samples, 0);
     }
     void skip() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -98,9 +138,13 @@ class Capture final : public audio::IAudioCapture {
     template <typename Predicate> bool await(Predicate predicate) {
         std::unique_lock<std::mutex> lock(mutex_);
         const auto end = std::chrono::steady_clock::now() + 2s;
-        while (!predicate() && std::chrono::steady_clock::now() < end)
-            changed_.wait_for(lock, 20ms);
-        return predicate();
+        while (!predicate()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= end)
+                return false;
+            changed_.wait_until(lock, std::min(end, now + 20ms));
+        }
+        return true;
     }
 
     audio::AudioConfig config;
@@ -109,7 +153,7 @@ class Capture final : public audio::IAudioCapture {
     std::atomic<bool> failed{false};
 
   private:
-    void appendLocked(std::size_t count, std::int16_t level) {
+    void appendLocked(std::size_t count, std::int16_t level) const {
         for (std::size_t i = 0; i < count; ++i)
             snapshot_.frames.push_back(
                 {next_++, audio::PcmSamples(oww::FrameSamples, level)});
@@ -121,14 +165,16 @@ class Capture final : public audio::IAudioCapture {
     void newSessionLocked() {
         ++snapshot_.session_id;
         snapshot_.frames.clear();
+        after_snapshot_.clear();
         next_ = 0;
     }
 
     mutable std::mutex mutex_;
     mutable std::condition_variable changed_;
     mutable std::size_t reads_ = 0;
-    std::uint64_t next_ = 0;
-    audio::AudioSnapshot snapshot_;
+    mutable std::uint64_t next_ = 0;
+    mutable audio::AudioSnapshot snapshot_;
+    mutable std::vector<std::int16_t> after_snapshot_;
 };
 
 class WakeWord final : public oww::IOpenWakeWord {

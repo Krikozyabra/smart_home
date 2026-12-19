@@ -1,4 +1,5 @@
 #include "RussianTextNorm.h"
+#include "nlu/RussianText.h"
 
 #include <algorithm>
 #include <iterator>
@@ -426,3 +427,11 @@ std::optional<Color> spokenColor(std::u32string_view word) {
 }
 
 } // namespace smart_home::nlu::detail
+
+namespace smart_home::nlu {
+
+std::string normalizeRussianText(std::string_view text) {
+    return detail::parseRussianText(text).normalized();
+}
+
+} // namespace smart_home::nlu

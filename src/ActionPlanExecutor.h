@@ -20,7 +20,7 @@ namespace smart_home::runtime {
 /// Владеет одним рабочим потоком. Все публичные вызовы идут через реактор.
 class ActionPlanExecutor {
   public:
-    using Reply = std::function<void(std::uint64_t, std::string)>;
+    using Reply = std::function<void(std::uint64_t, std::string, bool)>;
     /** @brief Подписывается на результаты и запускает ожидание заданий.
      * @pre Все зависимости живут дольше исполнителя. Сервисы зарегистрированы
      * до создания исполнителя и не меняются до остановки.
@@ -32,7 +32,8 @@ class ActionPlanExecutor {
     ~ActionPlanExecutor();
     /// Исполняет план на потоке реактора. Заимствует аргументы до возврата.
     void execute(const voice::VoiceTurnCompletedEvent &event,
-                 const std::function<void(nlu::AmbiguityPolicy)> &set_policy);
+                 const std::function<void(nlu::AmbiguityPolicy)> &set_policy,
+                 VoiceExecution *guess = nullptr);
     /// Отзывает текущий ход и отменяет оставшиеся задания без ожидания.
     void cancel() noexcept;
     /// Отменяет ход, снимает подписку и дожидается выхода из обработчика.
@@ -65,6 +66,7 @@ class ActionPlanExecutor {
         // nullopt означает ожидание результата. Пустая строка означает тишину.
         std::vector<std::optional<std::string>> parts;
         std::size_t waiting = 0;
+        bool succeeded = true;
         events::TimerHandle timer;
     };
 

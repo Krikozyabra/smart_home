@@ -414,6 +414,7 @@ private:
     }
     void received(const mosquitto_message* message) {
         MqttMessage copy;
+        copy.received_at = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_ || !connection_.tag(copy)) return;

@@ -5,6 +5,9 @@
 
 #include "actions/ActionCatalog.h"
 
+#include <cstddef>
+#include <filesystem>
+#include <map>
 #include <string>
 
 namespace smart_home::nlu {
@@ -30,6 +33,13 @@ struct NluConfig {
     float temperature = 0.0F;    ///< Температура, [0, 2]. Ноль даёт greedy.
     AmbiguityPolicy ambiguity_policy = AmbiguityPolicy::Clarify;
     actions::ActionCatalog service_actions{}; ///< Каталог, копируемый движком.
+    float synonym_threshold = 0.90F; ///< Минимальная вероятность, (0.5, 1].
+    std::size_t command_pool_save_every = 5; ///< Новых связей на один снимок.
+    std::filesystem::path
+        command_pool_path{}; ///< Пустой путь оставляет пул в RAM.
+    /// Версии поведения сервисов и сценариев по ID из service_actions.
+    /// Изменение версии исключает загрузку ранее выученных синонимов.
+    std::map<std::string, std::string> service_command_revisions{};
 };
 
 /**

@@ -34,13 +34,24 @@ class VoiceOrchestrator {
 
   private:
     void onTurn(const voice::VoiceTurnCompletedEvent &event);
+    void onCancel(const voice::VoiceCancelEvent &event);
+    void onWrite(const PropertyWriteEvent &event);
+    void onReports(const PropertyReportBatch &batch);
+    void onSave(bool succeeded);
+    void retryUndo();
+    void decide();
     void onError(const voice::VoiceErrorEvent &event);
     voice::VoicePipeline &pipeline_;
     DeviceController &devices_;
     cli::ICliOutputSink &output_;
     ActionPlanExecutor executor_;
+    std::optional<VoiceExecution> guess_;
+    // Отменённые сетевые записи ждут только подтверждения для компенсации.
+    // В обучение и журнал следующей команды они не попадают.
+    std::optional<VoiceExecution> late_undo_;
     std::optional<std::uint64_t> question_turn_;
     std::uint64_t last_turn_ = 0;
-    events::Subscription turn_, timeout_, error_, home_changed_;
+    events::Subscription turn_, timeout_, error_, home_changed_, cancel_,
+        write_, reports_, saved_;
 };
 } // namespace smart_home::runtime

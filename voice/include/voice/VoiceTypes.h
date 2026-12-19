@@ -20,6 +20,7 @@ enum class VoiceState {
     ProcessingTurn,      ///< Инференс или ожидание ответа от приложения.
     Speaking,            ///< Вывод речи и выдержка защитной паузы.
     WaitingClarifyOnset, ///< Ожидается ответ на вопрос без ключевого слова.
+    WaitingCancelOnset,  ///< Открыто окно отмены догадки без ключевого слова.
     Failed               ///< Сбой завершил рабочие потоки.
 };
 
@@ -31,11 +32,31 @@ struct VoiceTurnCompletedEvent {
     bool truncated_by_max_duration; ///< PCM достиг предельной длительности.
     /// Абсолютный срок completeTurn(), включая ожидание в очереди реактора.
     std::chrono::steady_clock::time_point response_deadline{};
+    /// Политика на момент интерпретации, необходимая для отмены её изменения.
+    nlu::AmbiguityPolicy policy = nlu::AmbiguityPolicy::Clarify;
 };
 
 /** @brief На озвученный вопрос не получен распознанный ответ. */
 struct VoiceClarifyTimedOutEvent {
     std::uint64_t turn_id; ///< Идентификатор хода, в котором задан вопрос.
+};
+
+/// Итог проверки одного голосового хода с догадкой.
+enum class CancelOutcome {
+    Cancelled,  ///< Распознана полная команда отмены.
+    Elapsed,    ///< Время истекло, начатая вовремя речь разобрана.
+    Interrupted ///< Прослушивание прервано, обучение запрещено.
+};
+
+/** @brief Результат прослушивания для исходного хода с догадкой.
+ * @details Доставляется по значению. Только Elapsed допускает подтверждение
+ * через VoicePipeline::resolveGuess() до decision_deadline.
+ */
+struct VoiceCancelEvent {
+    std::uint64_t turn_id; ///< Номер исходного хода.
+    CancelOutcome outcome; ///< Итог прослушивания.
+    std::chrono::steady_clock::time_point
+        decision_deadline{}; ///< Срок решения.
 };
 
 /** @brief Первая ошибка запуска оборудования или выполнения конвейера. */

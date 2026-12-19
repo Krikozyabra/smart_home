@@ -11,6 +11,7 @@
 #include "execution/CommandDispatcher.h"
 
 #ifdef SMART_HOME_HAS_VOICE
+#include "VoiceExecution.h"
 #include "nlu/NluTypes.h"
 #endif
 
@@ -102,17 +103,35 @@ class DeviceController {
     nlu::HomeContextSnapshot homeContext();
     /// Выполняет операцию дома внутри текущего пакета и возвращает её реплику.
     using ApplyHomeAction = std::function<std::string(const nlu::NluAction &)>;
-    /** @brief Резервирует общий слот снимка и передаёт операции дома исполнителю.
+    struct VoiceBatchReply {
+        std::string text;
+        bool succeeded;
+        std::size_t save_position = 0;
+    };
+    struct VoiceUndoReply {
+        std::string text;
+        bool busy = false;
+    };
+    /** @brief Резервирует общий слот снимка и передаёт операции дома
+     * исполнителю.
      * @param actions Полный план для предварительной оценки изменений.
      * @param output Приёмник диагностики и состояния снимка.
      * @param execute Вызывается синхронно при доступном резерве или чтении.
      * Нельзя сохранять полученный обработчик после возврата из execute.
+     * @param guess Необязательный журнал, заполняется во время выполнения.
      * @return Реплика о сохранении, отказе из-за очереди или пустая строка.
-     * @throws std::invalid_argument При неизвестной операции, вопросе или отказе.
+     * @throws std::invalid_argument При неизвестной операции, вопросе или
+     * отказе.
      */
-    std::string runVoiceBatch(const std::vector<nlu::NluAction> &actions,
-                              cli::ICliOutputSink &output,
-                              const std::function<void(const ApplyHomeAction &)> &execute);
+    VoiceBatchReply
+    runVoiceBatch(const std::vector<nlu::NluAction> &actions,
+                  cli::ICliOutputSink &output,
+                  const std::function<void(const ApplyHomeAction &)> &execute,
+                  VoiceExecution *guess = nullptr);
+    /// Восстанавливает актуальные цели в обратном порядке одним пакетом.
+    /// Возвращает отчёт о восстановлении, конфликтах и статусе сохранения.
+    VoiceUndoReply undoVoiceBatch(const VoiceExecution &guess,
+                                  cli::ICliOutputSink &output);
 #endif
 
   private:
@@ -129,6 +148,9 @@ class DeviceController {
     struct CommandResult {
         std::optional<Value> value;
         bool accepted_for_mqtt;
+#ifdef SMART_HOME_HAS_VOICE
+        std::optional<std::chrono::steady_clock::time_point> sent_at{};
+#endif
     };
     enum class SaveStatus { None, Queued, Failed, Busy };
     SaveStatus runBatch(Effects effects, cli::ICliOutputSink &output,

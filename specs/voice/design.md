@@ -55,7 +55,11 @@ stateDiagram-v2
     WaitingSpeechOnset --> ListeningWakeWord : vad_onset_timeout_ms (речи нет)
     CapturingSpeech --> ProcessingTurn : тишина vad_silence_hangover_ms ИЛИ max_utterance_seconds
     ProcessingTurn --> Speaking : пустой STT (кэш) ИЛИ completeTurn(turn_id, reply != "")
-    ProcessingTurn --> ListeningWakeWord : completeTurn(reply == "") ИЛИ turn_response_timeout_ms
+    ProcessingTurn --> ListeningWakeWord : пустой ответ без отмены или тайм-аут
+    ProcessingTurn --> WaitingCancelOnset : молчаливая догадка с правом отмены
+    Speaking --> WaitingCancelOnset : догадка после ответа и защиты от эха
+    WaitingCancelOnset --> CapturingSpeech : начало речи в пределах окна
+    WaitingCancelOnset --> ProcessingTurn : окончание окна
     Speaking --> WaitingClarifyOnset : очередь playback пуста && expect_clarification
     Speaking --> ListeningWakeWord : очередь playback пуста && !expect_clarification
     WaitingClarifyOnset --> CapturingSpeech : VAD >= vad_onset_frames (и дальше >5 с до паузы)
@@ -141,7 +145,8 @@ sequenceDiagram
   - `void updateHomeContext(nlu::HomeContextSnapshot snapshot);`
   - `void setPendingClarification(std::optional<nlu::PendingClarification> pending);`
   - `void setAmbiguityPolicy(nlu::AmbiguityPolicy policy);`
-  - `void completeTurn(std::uint64_t turn_id, std::string reply_text, bool expect_clarification = false);`
+  - `void completeTurn(std::uint64_t turn_id, std::string reply_text, bool expect_clarification = false, bool allow_cancel = false);`
+  - `void resolveGuess(std::uint64_t turn_id, bool confirmed);`
   - `void speak(std::string text);` (внешнее объявление без входа в `WaitingClarifyOnset`)
   - `VoiceState state() const noexcept;`
 
@@ -160,3 +165,29 @@ sequenceDiagram
 срок один раз в `offerTurn`. Срок используется конвейером и приложением
 в одном процессе. Сериализация в MQTT и состояние дома не требуется.
 Отмена внешних запросов и сбор ответа остаются у runtime.
+
+## 8. Окно отмены
+
+При получении `NluResult::guess` поток захвата запоминает пару из
+`turn_id` и ID догадки. Только ответ с `allow_cancel` открывает окно.
+Кадры, накопленные до готовности микрофона, отбрасываются обычным
+механизмом защиты от эха. Начало окна и его конец разделены ровно пятью
+секундами на монотонных часах. Этот срок не зависит от таймера уточнений.
+
+Для кадра с меткой `published_at` момент первого отсчёта оценивается
+вычитанием 80 мс. VAD проверяет энергию внутри окна с точностью до
+отсчёта и сохраняет для STT весь кадр. Это оценка по времени публикации
+с погрешностью задержки аудиотракта. Если источник не предоставляет
+метки, используется момент опроса. При своевременном первом звучном
+кадре обработка продолжается до конца реплики, даже если VAD подтвердил
+начало позже. Без заключительного кадра и при разрыве последовательности
+подтверждения обучения нет.
+
+Полное совпадение с «отмени» после нормализации даёт `Cancelled`.
+При ошибке или остановке результатом становится `Interrupted`.
+Оба исхода отклоняют догадку на рабочем потоке до передачи
+`VoiceCancelEvent` реактору. Исход `Elapsed` открывает однократное ожидание
+решения `resolveGuess(turn_id, confirmed)` до `decision_deadline`.
+Сбой захвата в этот момент отменяет обучение без повторной публикации
+события. Вызов `INluEngine::resolveGuess` выполняется на том же потоке,
+который интерпретировал исходную фразу.

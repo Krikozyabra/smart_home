@@ -34,6 +34,13 @@ void validateConfig(const NluConfig &config) {
     if (!std::isfinite(config.fast_path_margin) ||
         config.fast_path_margin < 0.F || config.fast_path_margin >= 1.F)
         throw std::invalid_argument("NLU fast_path_margin must be in [0, 1).");
+    if (!std::isfinite(config.synonym_threshold) ||
+        config.synonym_threshold <= 0.5F || config.synonym_threshold > 1.F)
+        throw std::invalid_argument(
+            "NLU synonym_threshold must be in (0.5, 1].");
+    if (config.command_pool_save_every == 0 ||
+        config.command_pool_path.native().find('\0') != std::string::npos)
+        throw std::invalid_argument("Invalid NLU command-pool settings.");
     if (config.context_tokens < 512 || config.max_output_tokens < 1 ||
         config.max_output_tokens > config.context_tokens - 384)
         throw std::invalid_argument("NLU context requires at least 512 tokens "
@@ -45,6 +52,11 @@ void validateConfig(const NluConfig &config) {
         throw std::invalid_argument("Invalid NLU ambiguity policy.");
 
     detail::indexServiceExamples(config.service_actions);
+    for (const auto &[id, revision] : config.service_command_revisions) {
+        if (!config.service_actions.find(id) || revision.empty())
+            throw std::invalid_argument(
+                "Invalid NLU service command revision.");
+    }
     readableFile(config.fast_model_path, "fast_model_path");
     readableFile(config.fast_vocab_path, "fast_vocab_path");
     readableFile(config.fast_intents_path, "fast_intents_path");

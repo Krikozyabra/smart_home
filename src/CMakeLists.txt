@@ -13,7 +13,7 @@ function(add_runtime_app app implementation persistence testing)
             ${src}/VoiceOrchestrator.cpp ${src}/VoiceRuntimeStack.cpp)
         # RuntimeConfig and the internal orchestration tests use the module's configuration types.
         list(APPEND config_dependencies SmartHome::Voice SmartHome::Actions)
-        target_link_libraries(${implementation} PRIVATE SmartHome::ActionJson)
+        target_link_libraries(${implementation} PRIVATE SmartHome::ActionJson OpenSSL::Crypto)
         target_compile_definitions(${implementation} PUBLIC SMART_HOME_HAS_VOICE=1)
     endif()
     target_link_libraries(${implementation} PRIVATE ${config_dependencies}

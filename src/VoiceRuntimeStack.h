@@ -27,6 +27,9 @@ class VoiceRuntimeStack {
     /// @return Конвейер, доступный до разрушения стека. Жизненным циклом
     /// управляет поток реактора.
     voice::VoicePipeline &pipeline() { return pipeline_; }
+    /// Сохраняет подтверждённые фразы после остановки конвейера.
+    /// Ошибку записи получает вызывающий код до освобождения StateLock.
+    void flushCommandPool() { nlu_.flushCommandPool(); }
 
   private:
     audio::AlsaAudioCapture capture_;

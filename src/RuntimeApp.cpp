@@ -85,9 +85,20 @@ class RuntimeApp {
         exiting_ = true;
         reactor_.removeHandler(STDIN_FILENO);
         command_.cancel();
+        bool pool_saved = true;
 #ifdef SMART_HOME_HAS_VOICE
         // Stop queued turns and join the voice and service workers.
         voice_.reset();
+        if (stack_) {
+            try {
+                stack_->flushCommandPool();
+            } catch (const std::exception &) {
+                pool_saved = false;
+                logging::log(logging::Level::Error, "Runtime",
+                             "Final command pool save failed.");
+                output_.writeError("Unable to save learned voice commands.");
+            }
+        }
         stack_.reset();
 #endif
         zigbee_timer_.cancel();
@@ -108,7 +119,7 @@ class RuntimeApp {
         }
         store_.worker().stop();
         collect();
-        return store_.close(final_queued, output_) ? 0 : 1;
+        return store_.close(final_queued, output_) && pool_saved ? 0 : 1;
     }
 
   private:

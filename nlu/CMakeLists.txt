@@ -4,11 +4,13 @@ if(NOT SMART_HOME_BUILD_NLU)
 endif()
 
 include(${PROJECT_SOURCE_DIR}/cmake/LlamaCpp.cmake)
+find_package(Threads REQUIRED)
 
 add_library(smart_home_nlu STATIC
     src/ActionValidator.cpp
     src/CascadeNluEngine.cpp
     src/Clarification.cpp
+    src/CommandPool.cpp
     src/FastActions.cpp
     src/GrammarBuilder.cpp
     src/NluConfig.cpp
@@ -26,4 +28,4 @@ target_compile_options(smart_home_nlu PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(smart_home_nlu PUBLIC SmartHome::Common SmartHome::Devices
     SmartHome::Actions
     PRIVATE SmartHome::OnnxRuntime SmartHome::Drivers SmartHome::Logging
-            SmartHome::LlamaCpp SmartHome::ActionJson)
+            SmartHome::LlamaCpp SmartHome::ActionJson SmartHome::Platform Threads::Threads)

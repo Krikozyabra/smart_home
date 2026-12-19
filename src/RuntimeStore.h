@@ -52,6 +52,8 @@ class RuntimeStore {
     persistence::SaveWorker &worker() { return worker_; }
     /// @return Ревизия текущего состояния в RAM.
     persistence::Revision revision() const { return revision_; }
+    /// Число отправленных снимков, ещё не получивших ответа на реакторе.
+    std::size_t pendingSaves() const { return pending_saves_; }
     /// Продвигает ревизию после логического изменения на потоке реактора.
     void markChanged();
     /** @brief Готовит на потоке реактора снимок инвентаря, драйверов и графа.
@@ -86,6 +88,7 @@ class RuntimeStore {
     ontology::LadybugOntologyStorage graph_;
     persistence::SaveWorker worker_;
     persistence::Revision revision_, confirmed_;
+    std::size_t pending_saves_ = 0;
     bool unsaved_ = false;
     bool last_save_success_ = true;
 };

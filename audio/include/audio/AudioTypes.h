@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -16,6 +17,9 @@ struct AudioFrame {
     std::uint64_t sequence =
         0;              ///< Номер с нуля; пропуск означает потерю кадров.
     PcmSamples samples; ///< Отсчёты всех каналов interleaved.
+    /// Момент публикации полного кадра в кольце. Ноль, если источник
+    /// не предоставляет монотонную метку времени.
+    std::chrono::steady_clock::time_point published_at{};
 };
 
 /** @brief Независимая согласованная копия кольца от старых кадров к новым. */

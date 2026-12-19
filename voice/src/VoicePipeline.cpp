@@ -1,7 +1,9 @@
 #include "voice/VoicePipeline.h"
+#include "Testing.h"
 #include "TtsPhraseCache.h"
 #include "VadStateMachine.h"
 #include "logging/Logging.h"
+#include "nlu/RussianText.h"
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +24,18 @@ using Clock = std::chrono::steady_clock;
 using Millis = std::chrono::milliseconds;
 constexpr Millis FrameDuration{detail::FrameDurationMs};
 constexpr auto PollInterval = FrameDuration / 2;
+
+// Число отсчётов, строго предшествующих границе. Метка ALSA относится
+// к уже собранному кадру, а не к его первому отсчёту.
+std::size_t samplesBefore(Clock::time_point frame_start,
+                          Clock::time_point boundary) {
+    using Sample = std::chrono::duration<std::int64_t,
+                                         std::ratio<1, detail::CaptureRateHz>>;
+    const auto offset =
+        std::clamp(boundary - frame_start, Clock::duration::zero(),
+                   Clock::duration(FrameDuration));
+    return static_cast<std::size_t>(std::chrono::ceil<Sample>(offset).count());
+}
 
 struct CaptureCursor {
     bool selectSession(std::uint64_t session_id) {
@@ -67,6 +81,7 @@ struct Listener {
 struct TurnReply {
     bool spoken;
     bool expect_clarification;
+    bool allow_cancel;
 };
 
 std::uint64_t nextTurnId() {
@@ -177,7 +192,8 @@ class VoicePipeline::Impl {
         next_policy_ = policy;
     }
 
-    void completeTurn(std::uint64_t id, std::string text, bool clarify) {
+    void completeTurn(std::uint64_t id, std::string text, bool clarify,
+                      bool allow_cancel) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_ || active_turn_ != id || turn_reply_ ||
             Clock::now() >= turn_deadline_)
@@ -185,9 +201,21 @@ class VoicePipeline::Impl {
         const bool spoken = !text.empty();
         if (spoken)
             enqueueLocked(std::move(text));
-        turn_reply_ = TurnReply{spoken, spoken && clarify};
+        turn_reply_ =
+            TurnReply{spoken, spoken && clarify, allow_cancel && !clarify};
         changed_.notify_all();
     }
+
+    void resolveGuess(std::uint64_t id, bool confirmed) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_ || decision_turn_ != id || decision_ ||
+            Clock::now() >= decision_deadline_)
+            return;
+        decision_ = confirmed;
+        changed_.notify_all();
+    }
+
+    std::function<Clock::time_point()> window_now = Clock::now;
 
     void speak(std::string text) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -515,6 +543,7 @@ class VoicePipeline::Impl {
 
     std::optional<TurnReply> offerTurn(VoiceTurnCompletedEvent event,
                                        const char *&stage) {
+        event.policy = nlu_.ambiguityPolicy();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_)
@@ -551,6 +580,122 @@ class VoicePipeline::Impl {
         return nlu_.interpret(transcript, *home, pending ? *pending : empty);
     }
 
+    CancelOutcome listenForCancel(Listener &listener, const char *&stage) {
+        auto &vad = listener.vad;
+        vad.reset();
+        const auto start = window_now();
+        const auto end = start + std::chrono::seconds(5);
+        setState(VoiceState::WaitingCancelOnset);
+        while (canConsume(listener)) {
+            stage = "capture";
+            capture_.rethrowIfFailed();
+            const auto now = window_now();
+            const auto snapshot = capture_.snapshot();
+            if (listener.cursor.selectSession(snapshot.session_id))
+                return CancelOutcome::Interrupted;
+            for (const auto &frame : snapshot.frames) {
+                if (listener.cursor.alreadyRead(frame.sequence))
+                    continue;
+                if (!canConsume(listener) ||
+                    !listener.cursor.advance(frame.sequence) ||
+                    frame.samples.size() != oww::FrameSamples)
+                    return CancelOutcome::Interrupted;
+                // Первым считается первый громкий кадр серии, даже если
+                // последующие кадры подтвердили начало уже после границы.
+                const bool stamped = frame.published_at != Clock::time_point{};
+                const auto stamp = stamped ? frame.published_at : now;
+                std::size_t first = 0, last = frame.samples.size();
+                if (!vad.hasOnset()) {
+                    if (stamped) {
+                        const auto frame_start = stamp - FrameDuration;
+                        first = samplesBefore(frame_start, start);
+                        last = samplesBefore(frame_start, end);
+                        if (first == frame.samples.size())
+                            continue;
+                    }
+                    if (!last || (!stamped && stamp >= end))
+                        return CancelOutcome::Elapsed;
+                }
+                using Result = detail::VadStateMachine::Result;
+                const auto result = vad.consume(frame.samples, first, last);
+                if (!vad.hasOnset() && stamp >= end)
+                    return CancelOutcome::Elapsed;
+                if (result == Result::Truncated)
+                    return CancelOutcome::Interrupted;
+                if (result == Result::SpeechStarted)
+                    setState(VoiceState::CapturingSpeech);
+                if (result != Result::Complete)
+                    continue;
+                stage = "stt";
+                setState(VoiceState::ProcessingTurn);
+                const auto text = nlu::normalizeRussianText(
+                    stt_.recognize(vad.data(), vad.size()).text);
+                if (text.empty() || !canConsume(listener))
+                    return CancelOutcome::Interrupted;
+                if (text == "отмени")
+                    return CancelOutcome::Cancelled;
+                if (stamp >= end)
+                    return CancelOutcome::Elapsed;
+                vad.reset();
+                setState(VoiceState::WaitingCancelOnset);
+                stage = "capture";
+            }
+            // Дождаться кадра, закрывающего окно. При зависшем захвате
+            // отсутствие данных нельзя использовать для обучения.
+            if (!vad.hasOnset() && now >= end + 3 * FrameDuration)
+                return CancelOutcome::Interrupted;
+            waitForNextFrame(listener);
+        }
+        return CancelOutcome::Interrupted;
+    }
+
+    // Только поток захвата обращается к guess_ и вызывает методы NLU.
+    void finishGuess(CancelOutcome outcome, const char *&stage) {
+        const auto [turn, guess] = *guess_;
+        bool confirmed = false;
+        if (outcome == CancelOutcome::Elapsed) {
+            setState(VoiceState::ProcessingTurn);
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (stopping_)
+                outcome = CancelOutcome::Interrupted;
+            else {
+                decision_turn_ = turn;
+                decision_deadline_ =
+                    Clock::now() + Millis{config_.turn_response_timeout_ms};
+                decision_.reset();
+                lock.unlock();
+                stage = "reactor";
+                reactor_.post(
+                    bus_, VoiceCancelEvent{turn, outcome, decision_deadline_});
+                lock.lock();
+                try {
+                    if (waitWithCaptureCheck(
+                            lock, decision_deadline_,
+                            [this] { return decision_.has_value(); }, stage))
+                        confirmed = decision_.value_or(false);
+                } catch (...) {
+                    // Исход уже опубликован. Снять догадку до обработки ошибки
+                    // захвата, чтобы runCapture не отправил второе событие.
+                    if (!lock.owns_lock())
+                        lock.lock();
+                    decision_turn_.reset();
+                    lock.unlock();
+                    guess_.reset();
+                    nlu_.resolveGuess(guess, false);
+                    throw;
+                }
+                decision_turn_.reset();
+            }
+        }
+        guess_.reset();
+        stage = "nlu";
+        nlu_.resolveGuess(guess, confirmed);
+        if (outcome != CancelOutcome::Elapsed) {
+            stage = "reactor";
+            reactor_.post(bus_, VoiceCancelEvent{turn, outcome});
+        }
+    }
+
     void processTurn(Listener &listener, bool truncated, const char *&stage) {
         setState(VoiceState::ProcessingTurn);
         stage = "stt";
@@ -559,22 +704,26 @@ class VoicePipeline::Impl {
             return;
 
         bool spoken = true;
+        bool allow_cancel = false;
         if (result.text.empty()) {
             expireClarification(listener, stage);
             speak(detail::UnheardPhrase);
         } else {
             stage = "nlu";
             auto meaning = interpret(result.text);
+            const auto id = nextTurnId();
+            if (meaning.guess)
+                guess_.emplace(id, meaning.guess->id);
             if (isStopping())
                 return;
             stage = "reactor";
-            const auto id = nextTurnId();
             const auto reply = offerTurn(
                 {id, std::move(result.text), std::move(meaning), truncated},
                 stage);
             if (isStopping())
                 return;
             spoken = reply && reply->spoken;
+            allow_cancel = reply && reply->allow_cancel;
             if (reply && reply->expect_clarification) {
                 listener.question_turn = id;
             } else {
@@ -588,6 +737,12 @@ class VoicePipeline::Impl {
                 return;
         } else {
             discardBuffered(listener, stage);
+            resetWakeWord(stage);
+        }
+        if (guess_) {
+            const auto outcome = allow_cancel ? listenForCancel(listener, stage)
+                                              : CancelOutcome::Interrupted;
+            finishGuess(outcome, stage);
             resetWakeWord(stage);
         }
         beginListening(listener);
@@ -647,7 +802,7 @@ class VoicePipeline::Impl {
             while (!isStopping()) {
                 if (echoPending(listener)) {
                     if (!waitForPlayback(listener, stage))
-                        return;
+                        break;
                     beginListening(listener);
                 }
                 expireOnset(listener, stage);
@@ -656,6 +811,13 @@ class VoicePipeline::Impl {
             }
         } catch (...) {
             failWorker(stage);
+        }
+        if (guess_) {
+            try {
+                finishGuess(CancelOutcome::Interrupted, stage);
+            } catch (...) {
+                failWorker(stage);
+            }
         }
     }
 
@@ -692,6 +854,10 @@ class VoicePipeline::Impl {
     std::optional<std::uint64_t> active_turn_;
     Clock::time_point turn_deadline_;
     std::optional<TurnReply> turn_reply_;
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> guess_;
+    std::optional<std::uint64_t> decision_turn_;
+    Clock::time_point decision_deadline_;
+    std::optional<bool> decision_;
 
     std::deque<std::string> playback_queue_;
     bool playback_busy_ = false;
@@ -731,8 +897,18 @@ void VoicePipeline::setAmbiguityPolicy(nlu::AmbiguityPolicy policy) {
 }
 
 void VoicePipeline::completeTurn(std::uint64_t turn_id, std::string reply_text,
-                                 bool expect_clarification) {
-    impl_->completeTurn(turn_id, std::move(reply_text), expect_clarification);
+                                 bool expect_clarification, bool allow_cancel) {
+    impl_->completeTurn(turn_id, std::move(reply_text), expect_clarification,
+                        allow_cancel);
+}
+
+void VoicePipeline::resolveGuess(std::uint64_t turn_id, bool confirmed) {
+    impl_->resolveGuess(turn_id, confirmed);
+}
+
+void detail::VoiceTestAccess::setWindowClock(
+    VoicePipeline &pipeline, std::function<Clock::time_point()> now) {
+    pipeline.impl_->window_now = std::move(now);
 }
 
 void VoicePipeline::speak(std::string text) { impl_->speak(std::move(text)); }

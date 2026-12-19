@@ -19,7 +19,13 @@ void tests() {
     control->awaitIdleRead(40, 3);
     auto snapshot = capture->snapshot();
     require(snapshot.frames.size() == 3, "bounded ring");
+    const auto now = std::chrono::steady_clock::now();
     for (unsigned i = 0; i < 3; ++i) {
+        const auto stamp = snapshot.frames[i].published_at;
+        require(stamp != std::chrono::steady_clock::time_point{} &&
+                    stamp <= now &&
+                    (!i || stamp >= snapshot.frames[i - 1].published_at),
+                "frame publication time must be monotonic");
         require(snapshot.frames[i].sequence == 7 + i,
                 "sequence after wrapping");
         require(snapshot.frames[i].samples == ramp(4, (7 + i) * 4),

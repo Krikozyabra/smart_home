@@ -6,8 +6,10 @@
 #include "nlu/ActionPlan.h"
 
 #include <json-c/json.h>
+#include <openssl/evp.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +19,30 @@
 namespace smart_home::runtime {
 namespace {
 using actions::detail::JsonDocument;
+
+// Не передаём в NLU содержание сценариев, ответы и адреса MQTT.
+std::string fingerprint(std::string_view definition) {
+    std::array<unsigned char, EVP_MAX_MD_SIZE> bytes{};
+    unsigned int length = 0;
+    if (EVP_Digest(definition.data(), definition.size(), bytes.data(), &length,
+                   EVP_sha256(), nullptr) != 1)
+        throw std::runtime_error("Could not fingerprint service settings.");
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string result;
+    for (unsigned int i = 0; i < length; ++i) {
+        result += hex[bytes[i] >> 4];
+        result += hex[bytes[i] & 15];
+    }
+    return result;
+}
+
+std::string_view serialized(json_object *object) {
+    const char *json =
+        json_object_to_json_string_ext(object, JSON_C_TO_STRING_PLAIN);
+    if (!json)
+        throw std::bad_alloc();
+    return json;
+}
 
 [[noreturn]] void invalid(const char *reason) {
     throw std::invalid_argument(std::string("actions-config: ") + reason);
@@ -108,11 +134,7 @@ std::vector<nlu::NluAction> scenario(json_object *steps,
     if (!json_object_is_type(steps, json_type_array) ||
         json_object_array_length(steps) > 16)
         invalid("expected 1..16 scenario steps.");
-    const char *json =
-        json_object_to_json_string_ext(steps, JSON_C_TO_STRING_PLAIN);
-    if (!json)
-        throw std::bad_alloc();
-    auto plan = nlu::decodeActionPlan(json);
+    auto plan = nlu::decodeActionPlan(serialized(steps));
     for (const auto &step : plan) {
         if (const auto *service = std::get_if<nlu::ServiceAction>(&step)) {
             // Only concrete handlers, never another scenario.
@@ -129,28 +151,38 @@ std::vector<nlu::NluAction> scenario(json_object *steps,
 } // namespace
 
 ActionSettings loadActions(const std::optional<std::string> &path,
-                           actions::ActionCatalog &catalog) {
+                           nlu::NluConfig &config) {
     ActionSettings settings;
     auto &registry = settings.registry;
     actions::registerBuiltinActions(registry);
     if (!path) {
-        catalog = registry.catalog();
+        config.service_actions = registry.catalog();
+        config.service_command_revisions.clear();
         return settings;
     }
     const auto root = readJson(*path);
     requireObject(root.get(), {"mqtt", "replies", "scenarios"});
-    if (auto *mqtt = json_object_object_get(root.get(), "mqtt"))
+    std::map<std::string, std::string> revisions;
+    if (auto *mqtt = json_object_object_get(root.get(), "mqtt")) {
         actions::registerMqttActions(registry, mqttConfig(mqtt));
+        const auto revision = fingerprint(serialized(mqtt));
+        for (const auto *id : {"music.play", "music.stop", "weather.current"})
+            if (registry.catalog().find(id))
+                revisions.emplace(id, revision);
+    }
     if (auto *replies = json_object_object_get(root.get(), "replies"))
         forEach(replies, [&](auto *item) {
             requireObject(item, {"id", "phrases", "reply"});
             auto reply = text(json_object_object_get(item, "reply"));
-            registry.add(descriptor(item), [reply = std::move(reply)](
-                                               const actions::ServiceAction &,
-                                               const actions::ActionContext &) {
-                return actions::ActionResult{
-                    actions::ActionResult::Status::Success, reply};
-            });
+            auto definition = descriptor(item);
+            revisions.emplace(definition.id, fingerprint("reply:" + reply));
+            registry.add(
+                std::move(definition),
+                [reply = std::move(reply)](const actions::ServiceAction &,
+                                           const actions::ActionContext &) {
+                    return actions::ActionResult{
+                        actions::ActionResult::Status::Success, reply};
+                });
         });
     auto descriptions = registry.catalog();
     if (auto *scenarios = json_object_object_get(root.get(), "scenarios"))
@@ -158,11 +190,19 @@ ActionSettings loadActions(const std::optional<std::string> &path,
             requireObject(item, {"id", "phrases", "actions"});
             auto definition = descriptor(item);
             descriptions.add(definition);
-            settings.scenarios.emplace(
-                definition.id, scenario(json_object_object_get(item, "actions"),
-                                        registry.catalog()));
+            auto *steps = json_object_object_get(item, "actions");
+            auto plan = scenario(steps, registry.catalog());
+            auto revision = "scenario:" + std::string(serialized(steps));
+            for (const auto &step : plan)
+                if (const auto *call = std::get_if<nlu::ServiceAction>(&step))
+                    if (const auto version = revisions.find(call->id);
+                        version != revisions.end())
+                        revision += version->second;
+            revisions.emplace(definition.id, fingerprint(revision));
+            settings.scenarios.emplace(definition.id, std::move(plan));
         });
-    catalog = std::move(descriptions);
+    config.service_actions = std::move(descriptions);
+    config.service_command_revisions = std::move(revisions);
     return settings;
 }
 } // namespace smart_home::runtime

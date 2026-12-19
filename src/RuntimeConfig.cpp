@@ -51,6 +51,8 @@ constexpr Option voice_options[] = {
     {"nlu-vocab", "SMART_HOME_NLU_VOCAB"},
     {"nlu-intents", "SMART_HOME_NLU_INTENTS"},
     {"nlu-llm-model", "SMART_HOME_NLU_LLM_MODEL"},
+    {"nlu-synonym-threshold", "SMART_HOME_NLU_SYNONYM_THRESHOLD"},
+    {"nlu-command-pool-save-every", "SMART_HOME_NLU_COMMAND_POOL_SAVE_EVERY"},
     {"tts-model", "SMART_HOME_TTS_MODEL"},
     {"tts-tokens", "SMART_HOME_TTS_TOKENS"},
     {"tts-speaker", "SMART_HOME_TTS_SPEAKER"},
@@ -209,7 +211,8 @@ Options readVoiceFile(const std::string &path) {
     return values;
 }
 
-VoiceSettings voiceSettings(const Options &options) {
+VoiceSettings voiceSettings(const Options &options,
+                            const std::filesystem::path &state_dir) {
     VoiceSettings config;
     const auto set = [&](const char *key, std::string &field) {
         if (const auto it = options.find(key); it != options.end())
@@ -224,6 +227,15 @@ VoiceSettings voiceSettings(const Options &options) {
     set("nlu-vocab", config.nlu.fast_vocab_path);
     set("nlu-intents", config.nlu.fast_intents_path);
     set("nlu-llm-model", config.nlu.llm_model_path);
+    config.nlu.command_pool_path = state_dir / "nlu-pool.bin";
+    if (const auto it = options.find("nlu-synonym-threshold");
+        it != options.end())
+        config.nlu.synonym_threshold =
+            number<float>(it->second, "nlu-synonym-threshold");
+    if (const auto it = options.find("nlu-command-pool-save-every");
+        it != options.end())
+        config.nlu.command_pool_save_every =
+            number<std::size_t>(it->second, "nlu-command-pool-save-every");
     set("tts-model", config.tts.model_path);
     set("tts-tokens", config.tts.tokens_path);
     set("tts-speaker", config.tts.speaker);
@@ -236,7 +248,7 @@ VoiceSettings voiceSettings(const Options &options) {
     std::optional<std::string> actions_path;
     if (const auto it = options.find("actions-config"); it != options.end())
         actions_path = it->second;
-    config.actions = loadActions(actions_path, config.nlu.service_actions);
+    config.actions = loadActions(actions_path, config.nlu);
     audio::validateConfig(config.capture);
     audio::validatePlaybackConfig(config.playback);
     const auto directory =
@@ -345,7 +357,7 @@ RuntimeConfig parseRuntimeConfig(int argc, const char *const argv[],
             // merge only fills keys absent from CLI and environment.
             voice.merge(readVoiceFile(path->second));
         }
-        config.voice = voiceSettings(voice);
+        config.voice = voiceSettings(voice, config.persistence.state_dir);
 #else
         throw std::invalid_argument(
             "Voice settings require SMART_HOME_BUILD_VOICE=ON.");

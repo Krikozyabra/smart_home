@@ -242,6 +242,7 @@ bool RuntimeStore::prepare(persist::Reservation &slot, DeviceRegistry &registry,
         database_.backupTo(snapshot.directory() / "state.sqlite");
         graph_.dumpToFile((snapshot.directory() / "ontology.lbdb").string());
         slot.submit(std::move(snapshot));
+        ++pending_saves_;
     } catch (...) {
         unsaved_ = true;
         output.writeLine("Save preparation failed; changes remain in RAM. Use "
@@ -256,6 +257,8 @@ bool RuntimeStore::prepare(persist::Reservation &slot, DeviceRegistry &registry,
 
 void RuntimeStore::acknowledge(const persist::SaveResult &result,
                                cli::ICliOutputSink &output) {
+    if (pending_saves_)
+        --pending_saves_;
     last_save_success_ = result.success;
     if (result.success) {
         confirmed_ = std::max(confirmed_, result.revision);

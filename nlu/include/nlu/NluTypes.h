@@ -139,7 +139,8 @@ struct RejectAction {
     std::string reason;
 };
 
-/// @brief Вызов сервиса с идентификатором из каталога и именованными параметрами.
+/// @brief Вызов сервиса с идентификатором из каталога и именованными
+/// параметрами.
 using ServiceAction = actions::ServiceAction;
 
 /// @brief Проверенное действие либо единственный вопрос или отказ по запросу.
@@ -157,11 +158,18 @@ enum class NluStage {
     LlamaFallback  ///< Резервная ступень llama.cpp.
 };
 
+/// @brief Догадка, ожидающая итогового решения приложения.
+struct SynonymGuess {
+    std::uint64_t id; ///< Номер догадки данного движка.
+    float confidence; ///< Вероятность варианта среди кандидатов и отказа.
+};
+
 /// @brief Результат с собственными копиями данных.
 struct NluResult {
     std::vector<NluAction> actions; ///< План в порядке выполнения.
     NluStage used_stage = NluStage::None;
     std::uint64_t latency_ms = 0; ///< Время обработки по монотонным часам, мс.
+    std::optional<SynonymGuess> guess{}; ///< Только для исполнимой догадки LLM.
 };
 
 } // namespace smart_home::nlu

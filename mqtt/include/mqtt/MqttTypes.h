@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -69,6 +70,9 @@ struct MqttMessage {
     MqttQoS qos = MqttQoS::AtMostOnce; ///< QoS полученного сообщения.
     bool retain = false; ///< Флаг входящего сообщения; не копия флага исходной публикации.
     MqttConnectionId connectionId = 0; ///< Соединение, в котором принято сообщение; 0 без поддержки.
+    /// Монотонное время поступления в клиент до помещения в очередь.
+    /// Пустая метка означает, что клиент не зафиксировал время поступления.
+    std::chrono::steady_clock::time_point received_at{};
 };
 
 } // namespace smart_home::mqtt

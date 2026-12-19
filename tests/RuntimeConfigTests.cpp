@@ -110,6 +110,7 @@ void configuration() {
         config << key << " = " << model << '\n';
     config << "tts-speaker = baya # из "
               "файла\ncapture-device=from-file\nvoice-wake-threshold=invalid\n";
+    config << "nlu-command-pool-save-every=3\nnlu-synonym-threshold=0.8\n";
     config.close();
     setenv("SMART_HOME_VOICE_CONFIG", "/missing/overridden/config", 1);
     setenv("SMART_HOME_VOICE_CAPTURE_DEVICE", "from-environment", 1);
@@ -124,6 +125,26 @@ void configuration() {
                 settings.tts.tokens_path.empty(),
             "voice configuration precedence or defaults changed");
     setenv("SMART_HOME_VOICE_CONFIG", file.c_str(), 1);
+    require(settings.nlu.command_pool_save_every == 3 &&
+                settings.nlu.synonym_threshold == 0.8f &&
+                settings.nlu.command_pool_path ==
+                    defaults.persistence.state_dir / "nlu-pool.bin",
+            "wrong command pool defaults or file settings");
+    setenv("SMART_HOME_NLU_SYNONYM_THRESHOLD", "0.95", 1);
+    setenv("SMART_HOME_NLU_COMMAND_POOL_SAVE_EVERY", "9", 1);
+    const auto overrides =
+        parse({"--runtime-state-dir=custom", "--nlu-command-pool-save-every=2"})
+            .voice.value();
+    require(overrides.nlu.command_pool_path == "custom/nlu-pool.bin" &&
+                overrides.nlu.synonym_threshold == 0.95f &&
+                overrides.nlu.command_pool_save_every == 2,
+            "command pool CLI and environment precedence");
+    for (const auto *arg :
+         {"--nlu-command-pool-save-every=0", "--nlu-command-pool-save-every=-1",
+          "--nlu-synonym-threshold=0.5", "--nlu-synonym-threshold=nan"})
+        expectException<std::invalid_argument>([&] { parse({arg}); });
+    unsetenv("SMART_HOME_NLU_SYNONYM_THRESHOLD");
+    unsetenv("SMART_HOME_NLU_COMMAND_POOL_SAVE_EVERY");
     require(parse({}).voice->pipeline.wake_threshold == 0.6f,
             "environment configuration file ignored");
     expectException<std::invalid_argument>(
@@ -159,6 +180,18 @@ void configuration() {
     setenv("SMART_HOME_ACTIONS_CONFIG", actions.c_str(), 1);
     require(parse({}).voice->actions.scenarios.size() == 1,
             "voice file overrode actions environment");
+    std::ofstream(actions) << R"({
+      "mqtt":{"host":"localhost","weather_topic":"weather/current","music_topic":"music/set"},
+      "replies":[{"id":"my.name","phrases":["Кто ты"],"reply":"Борис."}],
+      "scenarios":[{"id":"my.music","phrases":["Музыку"],
+        "actions":[{"action":"service","id":"music.play","arguments":{"query":"рок"}}]}]
+    })";
+    const auto changed = parse({}).voice->nlu.service_command_revisions;
+    const auto &before = custom.nlu.service_command_revisions;
+    require(changed.at("my.music") != before.at("my.music") &&
+                changed.at("my.name") != before.at("my.name") &&
+                changed.at("music.play") == before.at("music.play"),
+            "changed scenario or reply reused an old service identity");
     expectException<std::invalid_argument>(
         [] { parse({"--actions-config="}); });
     const auto invalid = [&](std::string_view value) {

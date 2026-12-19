@@ -15,14 +15,17 @@ class VadStateMachine {
     explicit VadStateMachine(const VoiceConfig &config);
     void reset() noexcept;
     void remember(const audio::PcmSamples &frame);
-    Result consume(const audio::PcmSamples &frame);
+    // На границе окна проверяем начало речи только по отсчётам внутри
+    // окна, сохраняя в буфере полный кадр для распознавания.
+    Result consume(const audio::PcmSamples &frame, std::size_t first = 0,
+                   std::size_t last = CaptureRateHz * FrameDurationMs / 1000);
+    bool hasOnset() const noexcept { return loud_frames_ != 0; }
     const std::int16_t *data() const noexcept { return pcm_.data(); }
     std::size_t size() const noexcept { return utterance_size_; }
 
   private:
     void append(const audio::PcmSamples &frame);
     void restoreHistory();
-    bool isSpeech(const audio::PcmSamples &frame) const;
 
     audio::PcmSamples pcm_;
     const std::size_t pre_roll_limit_frames_;

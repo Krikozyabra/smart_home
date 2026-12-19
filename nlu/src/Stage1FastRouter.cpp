@@ -1,5 +1,7 @@
 #include "Stage1FastRouter.h"
 
+#include "ServiceExamples.h"
+
 #include <onnxruntime_cxx_api.h>
 
 #include <algorithm>
@@ -84,8 +86,9 @@ class WordPiece {
         stop_ = required("[SEP]");
     }
 
-    bool tokenize(const RussianText &text, std::vector<std::int64_t> &ids,
-                  std::vector<std::int64_t> &mask) {
+    std::optional<bool> tokenize(const RussianText &text,
+                                 std::vector<std::int64_t> &ids,
+                                 std::vector<std::int64_t> &mask) {
         std::size_t offset = 0;
         bool known = false;
         ids[offset++] = start_;
@@ -93,11 +96,11 @@ class WordPiece {
             const auto begin = offset;
             if (word.text.size() <= 100) {
                 if (!appendPieces(word.text, ids, offset))
-                    return false;
+                    return std::nullopt;
             }
             if (begin == offset) {
                 if (offset == ids.size() - 1)
-                    return false;
+                    return std::nullopt;
                 ids[offset++] = unknown_;
             } else {
                 known = true;
@@ -179,11 +182,14 @@ class Encoder {
     }
 
     const std::vector<float> *embed(const RussianText &text) {
-        if (!vocabulary_.tokenize(text, ids_, mask_))
+        const auto known = vocabulary_.tokenize(text, ids_, mask_);
+        if (!known)
             return nullptr;
         const auto *name = output_name_.c_str();
         session_.Run(Ort::RunOptions{nullptr}, input_names_.data(),
                      inputs_.data(), inputs_.size(), &name, &output_, 1);
+        if (!*known)
+            return nullptr;
         const auto shape = output_.GetTensorTypeAndShapeInfo().GetShape();
         if ((shape.size() != 2 && shape.size() != 3) || shape.front() != 1 ||
             shape.back() <= 0 || (shape.size() == 3 && shape[1] != shape_[1]))
@@ -306,9 +312,77 @@ class Encoder {
 
 } // namespace
 
+namespace {
+
+float similarity(const std::vector<float> &left,
+                 const std::vector<float> &right) {
+    const auto score =
+        std::inner_product(left.begin(), left.end(), right.begin(), 0.0);
+    return static_cast<float>(std::clamp(score, -1.0, 1.0));
+}
+
+std::uint64_t phraseHash(const RussianText &text) {
+    auto hash = hashBytes(text.semicolon ? ";" : ".", initial_hash);
+    for (const auto &word : text.words) {
+        hash = hashBytes(word.quoted ? "'" : " ", hash);
+        hash = hashBytes(utf8(word.text), hash);
+    }
+    return hash;
+}
+
+struct Prototype {
+    std::string phrase;
+    std::string normalized;
+    std::uint64_t hash;
+    std::vector<float> embedding;
+};
+
+struct Command {
+    SourceCommand source;
+    std::vector<Prototype> originals;
+};
+
+std::string serviceKey(const actions::ActionDescriptor &service,
+                       const NluConfig &config) {
+    std::vector<std::string> arguments;
+    for (const auto &argument : service.arguments)
+        arguments.push_back(argument.name + ":" +
+                            std::to_string(static_cast<int>(argument.type)) +
+                            (argument.required ? "+" : "-"));
+    std::sort(arguments.begin(), arguments.end());
+    std::vector<std::string> phrases;
+    for (const auto &phrase : service.examples) {
+        const auto parsed = parseRussianText(phrase, true);
+        phrases.push_back(parsed.normalized() + ":" +
+                          std::to_string(phraseHash(parsed)));
+    }
+    std::sort(phrases.begin(), phrases.end());
+    phrases.erase(std::unique(phrases.begin(), phrases.end()), phrases.end());
+
+    auto hash = initial_hash;
+    const auto append = [&](std::string_view part) {
+        hash = hashBytes(std::to_string(part.size()) + ":", hash);
+        hash = hashBytes(part, hash);
+    };
+    append("arguments");
+    for (const auto &argument : arguments)
+        append(argument);
+    append("phrases");
+    for (const auto &phrase : phrases)
+        append(phrase);
+    append("revision");
+    if (const auto revision = config.service_command_revisions.find(service.id);
+        revision != config.service_command_revisions.end())
+        append(revision->second);
+    return "service:" + service.id + ":" + std::to_string(hash);
+}
+
+} // namespace
+
 class Stage1FastRouter::Impl {
   public:
-    explicit Impl(const NluConfig &config) : encoder(config) {
+    explicit Impl(const NluConfig &config, PoolTestHooks hooks)
+        : encoder(config) {
         std::ifstream file(config.fast_intents_path);
         std::string line;
         bool first = true;
@@ -324,58 +398,136 @@ class Stage1FastRouter::Impl {
             if (tab == std::string::npos || intent == intent_names.end())
                 throw std::runtime_error("NLU intent file requires a supported "
                                          "label and a tab-separated phrase.");
-            const auto phrase = std::string_view(line).substr(tab + 1);
-            const auto *embedding =
-                validName(phrase)
-                    ? encoder.embed(parseRussianText(phrase, true))
-                    : nullptr;
+            auto phrase = line.substr(tab + 1);
+            if (!validName(phrase))
+                throw std::runtime_error("Invalid NLU intent phrase.");
+            const auto parsed = parseRussianText(phrase, true);
+            const auto hash = phraseHash(parsed);
+            auto normalized = parsed.normalized();
+            const auto key = "intent:" + std::string(label) + ":" + normalized +
+                             ":" + std::to_string(hash);
+            const auto *embedding = encoder.embed(parsed);
             if (!embedding)
                 throw std::runtime_error("NLU intent file contains a phrase "
                                          "that the encoder cannot tokenize.");
-            prototypes[intent - intent_names.begin()].push_back(*embedding);
+            width = embedding->size();
+            const auto index =
+                static_cast<FastIntent>(intent - intent_names.begin());
+            commands.try_emplace(
+                key, Command{{key, index, {}},
+                             {{std::move(phrase), std::move(normalized), hash,
+                               *embedding}}});
         }
-        if (!file.eof() || file.bad() ||
-            std::all_of(prototypes.begin(), prototypes.end(),
-                        [](const auto &set) { return set.empty(); }))
+        if (!file.eof() || file.bad() || commands.empty())
             throw std::runtime_error(
                 "Could not read usable NLU intent prototypes.");
+        const auto examples = indexServiceExamples(config.service_actions);
+        for (const auto &service : config.service_actions.entries()) {
+            const auto key = serviceKey(service, config);
+            Command command{{key, std::nullopt, service.id}, {}};
+            for (const auto &phrase : service.examples) {
+                const auto parsed = parseRussianText(phrase, true);
+                auto normalized = parsed.normalized();
+                if (!examples.count(normalized))
+                    continue;
+                const auto *embedding = encoder.embed(parsed);
+                command.originals.push_back(
+                    {phrase, std::move(normalized), phraseHash(parsed),
+                     embedding ? *embedding : std::vector<float>{}});
+            }
+            if (!command.originals.empty())
+                commands.emplace(key, std::move(command));
+        }
+        std::unordered_set<std::string> keys;
+        for (const auto &[key, command] : commands)
+            keys.insert(key);
+        pool = std::make_unique<CommandPool>(config, width, keys,
+                                             std::move(hooks));
+    }
+
+    CommandRanking rank(const RussianText &text) {
+        CommandRanking result;
+        result.phrase_hash = phraseHash(text);
+        const auto normalized = text.normalized();
+        if (const auto *embedding = encoder.embed(text))
+            result.embedding = *embedding;
+        result.commands.reserve(commands.size());
+        std::unordered_map<std::string_view, std::size_t> indices;
+        for (const auto &[key, command] : commands) {
+            RankedCommand ranked{&command.source, {},    -1.F,
+                                 false,           false, false};
+            for (const auto &example : command.originals) {
+                const bool exact = example.hash == result.phrase_hash &&
+                                   example.normalized == normalized;
+                const auto score =
+                    !result.embedding.empty() && !example.embedding.empty()
+                        ? similarity(result.embedding, example.embedding)
+                        : -1.F;
+                if ((exact && !ranked.exact_source) ||
+                    (exact == ranked.exact_source &&
+                     (ranked.phrase.empty() || score > ranked.similarity))) {
+                    ranked.phrase = example.phrase;
+                    ranked.similarity = score;
+                    ranked.exact_source = exact;
+                }
+            }
+            indices.emplace(key, result.commands.size());
+            result.commands.push_back(ranked);
+        }
+        if (!result.embedding.empty()) {
+            for (const auto &example : pool->entries()) {
+                auto &ranked = result.commands[indices.at(example.command)];
+                const bool exact = example.phrase_hash == result.phrase_hash;
+                const auto score =
+                    similarity(result.embedding, example.embedding);
+                if ((exact || score >= ranked.similarity) &&
+                    !ranked.exact_learned) {
+                    ranked.similarity = score;
+                    ranked.learned = true;
+                    ranked.exact_learned = exact;
+                }
+            }
+        }
+        std::sort(result.commands.begin(), result.commands.end(),
+                  [](const auto &left, const auto &right) {
+                      if (left.similarity != right.similarity)
+                          return left.similarity > right.similarity;
+                      if (left.exact_source != right.exact_source)
+                          return left.exact_source;
+                      if (left.exact_learned != right.exact_learned)
+                          return left.exact_learned;
+                      return left.source->key < right.source->key;
+                  });
+        return result;
     }
 
     std::optional<FastPrediction> classify(const RussianText &text) {
-        const auto *embedding = encoder.embed(text);
-        if (!embedding)
+        const auto ranking = rank(text);
+        if (ranking.embedding.empty() || ranking.commands.empty())
             return std::nullopt;
-        auto best = -std::numeric_limits<float>::infinity();
-        auto runner_up = best;
-        FastIntent intent = FastIntent::Count;
-        for (std::size_t i = 0; i < prototypes.size(); ++i) {
-            if (prototypes[i].empty())
-                continue;
-            auto score = -1.F;
-            for (const auto &example : prototypes[i]) {
-                const auto similarity = std::inner_product(
-                    embedding->begin(), embedding->end(), example.begin(), 0.0);
-                score = std::max(score, static_cast<float>(
-                                            std::clamp(similarity, -1.0, 1.0)));
-            }
-            if (score > best) {
-                runner_up = best;
-                best = score;
-                intent = static_cast<FastIntent>(i);
-            } else {
-                runner_up = std::max(runner_up, score);
-            }
-        }
-        return FastPrediction{intent, best, best - std::max(runner_up, -1.F)};
+        const auto &best = ranking.commands.front();
+        if (!best.source->intent)
+            return std::nullopt;
+        const auto other = std::find_if(
+            ranking.commands.begin(), ranking.commands.end(),
+            [&](const auto &candidate) {
+                return candidate.source->intent != best.source->intent;
+            });
+        const auto runner_up =
+            other == ranking.commands.end() ? -1.F : other->similarity;
+        return FastPrediction{*best.source->intent, best.similarity,
+                              best.similarity - runner_up};
     }
 
-  private:
     Encoder encoder;
-    std::array<std::vector<std::vector<float>>, intent_count> prototypes;
+    std::unordered_map<std::string, Command> commands;
+    std::size_t width = 0;
+    std::unique_ptr<CommandPool> pool;
 };
 
-Stage1FastRouter::Stage1FastRouter(const NluConfig &config) try
-    : impl_(std::make_unique<Impl>(config)) {
+Stage1FastRouter::Stage1FastRouter(const NluConfig &config,
+                                   PoolTestHooks hooks) try
+    : impl_(std::make_unique<Impl>(config, std::move(hooks))) {
 } catch (const Ort::Exception &error) {
     throw std::runtime_error(
         std::string("Could not load or warm up the NLU encoder: ") +
@@ -391,5 +543,18 @@ Stage1FastRouter::classify(const RussianText &text) try {
     throw std::runtime_error(std::string("NLU encoder inference failed: ") +
                              error.what());
 }
+
+CommandRanking Stage1FastRouter::rank(const RussianText &text) try {
+    return impl_->rank(text);
+} catch (const Ort::Exception &error) {
+    throw std::runtime_error(std::string("NLU encoder inference failed: ") +
+                             error.what());
+}
+
+void Stage1FastRouter::confirm(const LearnedExample &example) {
+    impl_->pool->confirm(example);
+}
+
+void Stage1FastRouter::flush() { impl_->pool->flush(); }
 
 } // namespace smart_home::nlu::detail

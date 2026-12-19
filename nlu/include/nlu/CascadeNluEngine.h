@@ -42,6 +42,8 @@ class CascadeNluEngine final : public INluEngine {
                             std::nullopt) override;
     void setAmbiguityPolicy(AmbiguityPolicy policy) noexcept override;
     AmbiguityPolicy ambiguityPolicy() const noexcept override;
+    void resolveGuess(std::uint64_t guess_id, bool confirmed) override;
+    void flushCommandPool() override;
 
   private:
     friend struct detail::NluTestAccess;

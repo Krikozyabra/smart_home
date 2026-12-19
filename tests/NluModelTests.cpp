@@ -1,12 +1,16 @@
 #include "TestUtil.h"
 #include "nlu/CascadeNluEngine.h"
+#include "platform/TemporaryDirectory.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <sys/resource.h>
 
 namespace {
@@ -111,12 +115,172 @@ struct Measurements {
     }
 };
 
+struct SynonymSample {
+    std::string_view text;
+    DeviceId device = 0; // No device means this request should not execute.
+    std::string_view operation{};
+    Value value{};
+};
+
+const SynonymSample synonym_samples[] = {
+    {"Пусть настольная лампа загорится", 11, "on_off.set", true},
+    {"Настольной лампе пора загореться", 11, "on_off.set", true},
+    {"Потуши свет в гостиной", 11, "on_off.set", false},
+    {"Поддай свету у настольной лампы на десять пунктов", 11, "brightness.set",
+     40},
+    {"Дай семьдесят пять процентов яркости настольной лампе", 11,
+     "brightness.set", 75},
+    {"Зажги лампу на кухне", 12, "on_off.set", true},
+    {"Дай двадцать процентов яркости настольной лампе", 11, "brightness.set",
+     20},
+    {"Прибавь настольной лампе двадцать процентов яркости", 11,
+     "brightness.set", 50},
+    {"Не включай настольную лампу"},
+    {"Не гаси свет в гостиной"},
+    {"Не меняй яркость лампы"},
+    {"Включи свет в гараже"},
+    {"Сделай яркость настольной лампы сто пять процентов"},
+    {"В гостиной сегодня по радио играла музыка"},
+};
+
+bool matchesSynonymSample(const SynonymSample &sample,
+                          const NluResult &result) {
+    if (sample.device == 0 || result.actions.size() != 1)
+        return false;
+    const auto *action =
+        std::get_if<DeviceOperationAction>(&result.actions.front());
+    return action && matchesOperation(*action, sample.device, sample.operation,
+                                      sample.value);
+}
+
+bool executable(const NluResult &result) {
+    return std::any_of(
+        result.actions.begin(), result.actions.end(),
+        [](const NluAction &action) {
+            return !std::holds_alternative<RejectAction>(action) &&
+                   !std::holds_alternative<ClarifyAction>(action);
+        });
+}
+
+auto elapsedMicroseconds(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() -
+                                                                 start)
+        .count();
+}
+
+void measureSynonyms(NluConfig config) {
+    const auto context = sampleHome();
+    for (const auto threshold : {.75F, .90F, .95F}) {
+        platform::TemporaryDirectory pool(
+            std::filesystem::temp_directory_path(), "smart-home-nlu-model-");
+        config.synonym_threshold = threshold;
+        config.command_pool_path = pool.path() / "nlu-pool.bin";
+        const SynonymSample *learned = nullptr;
+        int eligible = 0;
+        int guesses = 0;
+        int false_executions = 0;
+        int false_guesses = 0;
+        int misses = 0;
+        auto startup = Clock::now();
+        {
+            CascadeNluEngine engine(config);
+            std::cout << "Synonym threshold " << threshold
+                      << ", startup with empty pool "
+                      << elapsedMicroseconds(startup) << " us\n";
+            Measurements first_queries;
+            for (const auto &sample : synonym_samples) {
+                const auto result = engine.interpret(sample.text, context);
+                const bool expected = sample.device != 0;
+                const bool correct = matchesSynonymSample(sample, result);
+                const bool proposed = executable(result);
+                eligible += expected;
+                misses += expected && !correct;
+                false_executions += proposed && !correct;
+                first_queries.matches += correct || (!expected && !proposed);
+                first_queries.milliseconds.push_back(result.latency_ms);
+                if (result.guess) {
+                    ++guesses;
+                    false_guesses += proposed && !correct;
+                    engine.resolveGuess(result.guess->id, false);
+                    if (correct && !learned)
+                        learned = &sample;
+                }
+                if (correct != expected || (proposed && !correct)) {
+                    std::cout
+                        << "  "
+                        << (proposed ? "Unexpected executable plan" : "Miss")
+                        << " for " << sample.text;
+                    if (result.guess)
+                        std::cout << ", guess " << result.guess->confidence;
+                    std::cout << '\n';
+                }
+            }
+            first_queries.print("  First query");
+            std::cout << "  False executions " << false_executions << '/'
+                      << std::size(synonym_samples) << ", misses " << misses
+                      << '/' << eligible << ", false LLM guesses "
+                      << false_guesses << '/' << guesses << '\n';
+            if (learned) {
+                auto start = Clock::now();
+                const auto candidate = engine.interpret(learned->text, context);
+                const auto before_confirmation = elapsedMicroseconds(start);
+                if (!candidate.guess ||
+                    !matchesSynonymSample(*learned, candidate)) {
+                    std::cout << "  A correct guess could not be reproduced "
+                                 "for replay\n";
+                    learned = nullptr;
+                } else {
+                    engine.resolveGuess(candidate.guess->id, true);
+                    start = Clock::now();
+                    const auto replay =
+                        engine.interpret(learned->text, context);
+                    std::cout << "  Before confirmation " << before_confirmation
+                              << " us, learned repeat "
+                              << elapsedMicroseconds(start) << " us, ONNX "
+                              << (replay.used_stage == NluStage::FastRouter &&
+                                  matchesSynonymSample(*learned, replay))
+                              << '\n';
+                    engine.flushCommandPool();
+                }
+            } else {
+                std::cout << "  No correct scored guess for a learned replay\n";
+            }
+        }
+        if (learned) {
+            startup = Clock::now();
+            CascadeNluEngine restored(config);
+            std::cout << "  Startup including saved pool restoration "
+                      << elapsedMicroseconds(startup) << " us\n";
+            const auto start = Clock::now();
+            const auto replay = restored.interpret(learned->text, context);
+            std::cout << "  First query after restart "
+                      << elapsedMicroseconds(start) << " us, ONNX "
+                      << (replay.used_stage == NluStage::FastRouter &&
+                          matchesSynonymSample(*learned, replay))
+                      << '\n';
+        }
+    }
+    rusage usage{};
+    require(getrusage(RUSAGE_SELF, &usage) == 0, "Could not read peak RSS");
+    std::cout << "Peak RSS " << usage.ru_maxrss << " KiB\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     try {
         require(argc == 5 || argc == 6, "Expected ONNX, WordPiece, intents, "
-                                        "GGUF and optional minimum accuracy");
+                                        "GGUF and optional minimum accuracy or "
+                                        "--synonyms");
+        NluConfig config;
+        config.fast_model_path = argv[1];
+        config.fast_vocab_path = argv[2];
+        config.fast_intents_path = argv[3];
+        config.llm_model_path = argv[4];
+        if (argc == 6 && std::string_view(argv[5]) == "--synonyms") {
+            measureSynonyms(config);
+            return 0;
+        }
         auto minimum = 0.0;
         if (argc == 6) {
             std::size_t consumed = 0;
@@ -127,7 +291,7 @@ int main(int argc, char **argv) {
         }
 
         const auto startup = Clock::now();
-        CascadeNluEngine engine(NluConfig{argv[1], argv[2], argv[3], argv[4]});
+        CascadeNluEngine engine(config);
         std::cout << "Load and warmup "
                   << std::chrono::duration_cast<std::chrono::milliseconds>(
                          Clock::now() - startup)
@@ -144,6 +308,8 @@ int main(int argc, char **argv) {
             ++context.state_revision;
             for (const auto &phrase : phrases) {
                 const auto result = engine.interpret(phrase.text, context);
+                if (result.guess)
+                    engine.resolveGuess(result.guess->id, false);
                 const auto stage = static_cast<std::size_t>(result.used_stage);
                 measurements.at(stage).milliseconds.push_back(
                     result.latency_ms);

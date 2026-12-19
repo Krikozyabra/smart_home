@@ -90,7 +90,8 @@ ActionPlanExecutor::expand(const std::vector<nlu::NluAction> &plan) const {
 
 void ActionPlanExecutor::execute(
     const voice::VoiceTurnCompletedEvent &event,
-    const std::function<void(nlu::AmbiguityPolicy)> &set_policy) {
+    const std::function<void(nlu::AmbiguityPolicy)> &set_policy,
+    VoiceExecution *guess) {
     cancel();
     const auto &requested = event.nlu_result.actions;
     const bool has_services =
@@ -116,34 +117,47 @@ void ActionPlanExecutor::execute(
                     finish();
             });
     }
-    auto status = devices_.runVoiceBatch(plan, output_, [&](const auto &apply) {
-        for (std::size_t i = 0; i < plan.size(); ++i) {
-            const auto &step = plan[i];
-            auto &part = current.parts[i];
-            try {
-                if (const auto *service =
-                        std::get_if<nlu::ServiceAction>(&step))
-                    submit(i, *service);
-                else if (const auto *policy =
-                             std::get_if<nlu::SetAmbiguityPolicyAction>(
-                                 &step)) {
-                    set_policy(policy->policy);
-                    part = "Правило уточнения установлено.";
-                } else
-                    part = apply(step);
-            } catch (const std::exception &) {
-                part = Failure;
-                logging::log(logging::Level::Warn, "Runtime",
-                             "Voice action failed.");
+    auto status = devices_.runVoiceBatch(
+        plan, output_,
+        [&](const auto &apply) {
+            if (guess)
+                guess->started = !plan.empty();
+            for (std::size_t i = 0; i < plan.size(); ++i) {
+                const auto &step = plan[i];
+                auto &part = current.parts[i];
+                try {
+                    if (const auto *service =
+                            std::get_if<nlu::ServiceAction>(&step)) {
+                        submit(i, *service);
+                        if (guess)
+                            guess->irreversible = true;
+                    } else if (const auto *policy =
+                                   std::get_if<nlu::SetAmbiguityPolicyAction>(
+                                       &step)) {
+                        set_policy(policy->policy);
+                        if (guess)
+                            guess->previous_policy = event.policy;
+                        part = "Правило уточнения установлено.";
+                    } else
+                        part = apply(step);
+                } catch (const std::exception &) {
+                    current.succeeded = false;
+                    part = Failure;
+                    logging::log(logging::Level::Warn, "Runtime",
+                                 "Voice action failed.");
+                }
             }
-        }
-    });
+        },
+        guess);
     // HomeChangedEvent may have stopped voice synchronously during
     // runVoiceBatch.
     if (!pending_)
         return;
+    current.succeeded &= status.succeeded && !plan.empty();
+    if (guess && status.save_position)
+        guess->save_positions.push_back(status.save_position);
     current.parts.back() =
-        plan.empty() ? "Нет действий для выполнения." : std::move(status);
+        plan.empty() ? "Нет действий для выполнения." : std::move(status.text);
     if (!current.waiting || Clock::now() >= deadline)
         finish();
 }
@@ -153,6 +167,7 @@ void ActionPlanExecutor::submit(std::size_t index,
     auto &turn = *pending_;
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_ || tasks_.size() >= MaxSteps) {
+        turn.succeeded = false;
         turn.parts[index] = Failure;
         return;
     }
@@ -208,6 +223,8 @@ void ActionPlanExecutor::receive(const Completed &event) {
         return;
     }
     pending_->parts[event.index] = serviceReply(event.result);
+    pending_->succeeded &=
+        event.result.status == actions::ActionResult::Status::Success;
     if (--pending_->waiting == 0)
         finish();
 }
@@ -231,7 +248,8 @@ void ActionPlanExecutor::finish() {
     if (timed_out)
         logging::log(logging::Level::Warn, "Runtime",
                      "Service response timed out.");
+    const bool succeeded = pending_->succeeded && !timed_out;
     cancel();
-    reply_(turn, std::move(reply));
+    reply_(turn, std::move(reply), succeeded);
 }
 } // namespace smart_home::runtime

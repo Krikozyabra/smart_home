@@ -270,6 +270,119 @@ bool isRead(FastIntent intent) {
     return intent >= FastIntent::ReadStatus && intent <= FastIntent::ReadPower;
 }
 
+bool scanRequested(const RussianText &text) {
+    return hasAny(text, {U"сканируй", U"просканируй", U"сканирование",
+                         U"сканировать", U"просканировать", U"поиск"});
+}
+
+bool saveRequested(const RussianText &text) {
+    return hasAny(text, {U"сохрани", U"сохранить", U"сохранение"});
+}
+
+enum class ActionCue {
+    On,
+    Off,
+    Read,
+    Set,
+    Increase,
+    Decrease,
+    Scan,
+    Save,
+    Policy,
+    RoomEdit,
+    AssignRoom,
+    AddDevice,
+    Delete,
+    Conflicting
+};
+
+std::optional<ActionCue> actionCue(const RussianText &text) {
+    const auto has = [&](auto predicate) {
+        return std::any_of(text.words.begin(), text.words.end(),
+                           [&](const auto &word) {
+                               return !word.quoted && predicate(word.text);
+                           });
+    };
+    const bool on = has(turnOn);
+    const bool off = has(turnOff);
+    const bool brighter = has(increase);
+    const bool dimmer = has(decrease);
+    if (on + off + brighter + dimmer > 1)
+        return ActionCue::Conflicting;
+    if (saveRequested(text))
+        return ActionCue::Save;
+    if (scanRequested(text))
+        return ActionCue::Scan;
+    if (on)
+        return ActionCue::On;
+    if (off)
+        return ActionCue::Off;
+    if (hasAny(text, {U"удали", U"удалить"}))
+        return ActionCue::Delete;
+    if (hasAny(text, {U"назначь", U"назначить", U"перемести", U"перенеси",
+                      U"привяжи", U"переместить"}))
+        return ActionCue::AssignRoom;
+    if (has(roomNoun) &&
+        hasAny(text, {U"создай", U"создать", U"добавь", U"добавить",
+                      U"переименуй", U"переименовать", U"обнови", U"обновить"}))
+        return ActionCue::RoomEdit;
+    if ((hasAny(text, {U"добавь", U"добавить", U"подключи", U"подключить",
+                       U"обнаружь"}) ||
+         (hasAny(text, {U"найди", U"найти"}) &&
+          hasAny(text, {U"новое", U"новый", U"новую", U"новые"}))) &&
+        hasAny(text, {U"устройство", U"устройства", U"датчик", U"датчики",
+                      U"лампу", U"розетку"}))
+        return ActionCue::AddDevice;
+    if (hasAny(text, {U"уточняй", U"спрашивай", U"отклоняй"}) ||
+        (has(setValue) && text.has(U"групповой")))
+        return ActionCue::Policy;
+    if (hasAny(text, {U"покажи", U"скажи", U"узнай", U"проверь", U"какая",
+                      U"какой", U"какое", U"который", U"сколько", U"ли"}))
+        return ActionCue::Read;
+    if (brighter)
+        return ActionCue::Increase;
+    if (dimmer)
+        return ActionCue::Decrease;
+    if (has(setValue))
+        return ActionCue::Set;
+    return std::nullopt;
+}
+
+bool matchesActionCue(FastIntent intent, ActionCue cue) {
+    switch (cue) {
+    case ActionCue::On:
+        return intent == FastIntent::TurnOn;
+    case ActionCue::Off:
+        return intent == FastIntent::TurnOff;
+    case ActionCue::Read:
+        return isRead(intent);
+    case ActionCue::Set:
+        return intent == FastIntent::SetBrightness ||
+               intent == FastIntent::SetColor ||
+               intent == FastIntent::SetAmbiguityPolicy;
+    case ActionCue::Increase:
+        return intent == FastIntent::IncreaseBrightness;
+    case ActionCue::Decrease:
+        return intent == FastIntent::DecreaseBrightness;
+    case ActionCue::Scan:
+        return intent == FastIntent::Scan;
+    case ActionCue::Save:
+        return intent == FastIntent::Save;
+    case ActionCue::Policy:
+        return intent == FastIntent::SetAmbiguityPolicy;
+    case ActionCue::RoomEdit:
+        return intent == FastIntent::AddOrUpdateRoom;
+    case ActionCue::AssignRoom:
+        return intent == FastIntent::AssignDeviceRoom;
+    case ActionCue::AddDevice:
+        return intent == FastIntent::AddDevice;
+    case ActionCue::Delete:
+    case ActionCue::Conflicting:
+        return false;
+    }
+    return false;
+}
+
 bool prepareOperation(FastIntent intent, const RussianText &text,
                       PendingClarification &request) {
     const auto has = [&](bool (*predicate)(std::u32string_view)) {
@@ -303,6 +416,8 @@ bool prepareOperation(FastIntent intent, const RussianText &text,
     case FastIntent::IncreaseBrightness:
     case FastIntent::DecreaseBrightness:
         request.ability_id = "brightness";
+        if (text.has(U"до"))
+            return false;
         return intent == FastIntent::IncreaseBrightness ? has(increase)
                                                         : has(decrease);
     case FastIntent::SetColor:
@@ -488,17 +603,118 @@ bool requiresFallback(const RussianText &text) {
                          }) > 1;
 }
 
+bool canSubstitute(const RussianText &request, const RussianText &reference,
+                   const HomeContextSnapshot &context,
+                   std::optional<FastIntent> intent) {
+    if (requiresFallback(request) || requiresFallback(reference))
+        return false;
+    if (const auto cue = actionCue(request)) {
+        if (cue == ActionCue::Conflicting ||
+            (intent ? !matchesActionCue(*intent, *cue)
+                    : cue != actionCue(reference)))
+            return false;
+    }
+    if ((intent == FastIntent::IncreaseBrightness ||
+         intent == FastIntent::DecreaseBrightness) &&
+        (request.has(U"до") || reference.has(U"до")))
+        return false;
+    PendingClarification unresolved;
+    const auto request_rooms = roomsIn(request, context);
+    const auto reference_rooms = roomsIn(reference, context);
+    if (request_rooms.separate_mentions || reference_rooms.separate_mentions ||
+        request_rooms.ids != reference_rooms.ids)
+        return false;
+    const auto request_devices =
+        devicesIn(request, context, request_rooms, unresolved);
+    const auto reference_devices =
+        devicesIn(reference, context, reference_rooms, unresolved);
+    if (request_devices.separate_mentions ||
+        reference_devices.separate_mentions ||
+        request_devices.ids != reference_devices.ids)
+        return false;
+
+    struct Slots {
+        std::vector<int> numbers;
+        std::vector<Color> colors;
+        std::vector<std::u32string> quoted;
+        std::vector<std::u32string> unknown_scopes;
+        DeviceKind device = DeviceKind::Unspecified;
+        bool group = false;
+        bool home = false;
+        bool decimal = false;
+    };
+    const auto slots = [&](const RussianText &text, WordSpan room,
+                           WordSpan device) {
+        Slots result;
+        const auto covered = [&](std::size_t index) {
+            return (room.begin <= index && index < room.end) ||
+                   (device.begin <= index && index < device.end);
+        };
+        for (std::size_t i = 0; i < text.words.size(); ++i) {
+            if (covered(i))
+                continue;
+            const auto &word = text.words[i];
+            if (word.quoted)
+                result.quoted.push_back(word.text);
+            if (const auto number = spokenNumber(text, i)) {
+                result.numbers.push_back(number->value);
+                i = number->end - 1;
+                continue;
+            }
+            if (const auto color = spokenColor(word.text))
+                result.colors.push_back(*color);
+            if (const auto kind = deviceKind(word.text);
+                kind != DeviceKind::Unspecified)
+                result.device = kind;
+            result.group = result.group || scopeWord(word.text);
+            if (intent == FastIntent::TurnOn || intent == FastIntent::TurnOff)
+                result.group = result.group ||
+                               oneOf(word.text, {U"лампы", U"светильники",
+                                                 U"розетки", U"устройства"});
+            result.home = result.home ||
+                          oneOf(word.text, {U"дом", U"доме", U"дома", U"дому"});
+            result.decimal =
+                result.decimal ||
+                std::any_of(word.text.begin(), word.text.end(),
+                            [](char32_t c) { return c >= U'0' && c <= U'9'; });
+            if (oneOf(word.text, {U"в", U"во", U"на", U"для", U"по", U"из",
+                                  U"у", U"к", U"до"}) &&
+                i + 1 < text.words.size() && !covered(i + 1) &&
+                !spokenNumber(text, i + 1) &&
+                !oneOf(text.words[i + 1].text,
+                       {U"дом", U"доме", U"дома", U"дому"})) {
+                result.unknown_scopes.push_back(text.words[i + 1].text);
+            }
+        }
+        if (result.numbers.empty() &&
+            (intent == FastIntent::IncreaseBrightness ||
+             intent == FastIntent::DecreaseBrightness))
+            result.numbers.push_back(10);
+        return result;
+    };
+    const auto a =
+        slots(request, request_rooms.match.span, request_devices.match.span);
+    const auto b = slots(reference, reference_rooms.match.span,
+                         reference_devices.match.span);
+    return !a.decimal && !b.decimal && a.numbers == b.numbers &&
+           a.colors == b.colors && a.quoted == b.quoted &&
+           a.unknown_scopes == b.unknown_scopes && a.device == b.device &&
+           a.group == b.group && a.home == b.home;
+}
+
 std::optional<ActionList>
 extractFastActions(FastIntent intent, const RussianText &text,
                    const HomeContextSnapshot &context) {
+    if (const auto cue = actionCue(text);
+        cue && !matchesActionCue(intent, *cue))
+        return std::nullopt;
     switch (intent) {
     case FastIntent::Scan:
-        if (hasAny(text, {U"сканируй", U"просканируй", U"сканирование",
-                          U"сканировать", U"найди", U"поиск"}))
+        if (scanRequested(text) || text.has(U"найди"))
             return ActionList{SystemAction{SystemAction::Kind::Scan}};
         return std::nullopt;
     case FastIntent::Save:
-        if (hasAny(text, {U"сохрани", U"сохранить", U"сохранение"}))
+        if (saveRequested(text))
             return ActionList{SystemAction{SystemAction::Kind::Save}};
         return std::nullopt;
     case FastIntent::SetAmbiguityPolicy:

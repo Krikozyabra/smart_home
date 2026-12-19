@@ -13,6 +13,9 @@ struct NluTestAccess {
     static CascadeNluEngine create(const NluConfig &config,
                                    Classifier classifier,
                                    FallbackTestHooks fallback);
+    static CascadeNluEngine createWithEncoder(const NluConfig &config,
+                                              FallbackTestHooks fallback,
+                                              PoolTestHooks pool = {});
     static bool parsesGrammar(const std::string &grammar);
 };
 

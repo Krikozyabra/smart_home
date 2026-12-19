@@ -18,6 +18,10 @@
 
 namespace smart_home::voice {
 
+namespace detail {
+struct VoiceTestAccess;
+}
+
 /**
  * @brief Связывает захват, распознавание и озвучивание через события реактора.
  * @details Зависимости принадлежат вызывающему и живут дольше конвейера.
@@ -75,12 +79,21 @@ class VoicePipeline {
      * @brief Завершает текущий ход и ставит непустой ответ UTF-8 в очередь.
      * @details При expect_clarification после озвучивания вопроса ожидается
      * ответ без ключевого слова. Передайте его контекст через
-     * setPendingClarification() до completeTurn(). Пустой ответ возвращает
-     * конвейер к ожиданию ключевого слова. Учитывается только первый ответ
+     * setPendingClarification() до completeTurn(). Для исполнимой догадки
+     * allow_cancel открывает пять секунд на отмену после ответа, в том числе
+     * пустого. Уточнение имеет приоритет. Учитывается только первый ответ
      * с текущим идентификатором, полученный до тайм-аута.
      */
     void completeTurn(std::uint64_t turn_id, std::string reply_text,
-                      bool expect_clarification = false);
+                      bool expect_clarification = false,
+                      bool allow_cancel = false);
+
+    /** @brief Передаёт решение для VoiceCancelEvent с исходом Elapsed.
+     * @details Поток NLU применяет первое своевременное решение для turn_id.
+     * Чужое, просроченное или повторное решение игнорируется. Без решения
+     * до указанного в событии срока догадка отбрасывается.
+     */
+    void resolveGuess(std::uint64_t turn_id, bool confirmed);
 
     /**
      * @brief Ставит объявление UTF-8 в очередь воспроизведения.
@@ -92,6 +105,7 @@ class VoicePipeline {
     VoiceState state() const noexcept;
 
   private:
+    friend struct detail::VoiceTestAccess;
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

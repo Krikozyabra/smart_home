@@ -316,8 +316,16 @@ bool DeviceController::applyZigbee(
         throw std::logic_error("Zigbee2MQTT discovery is disabled.");
     if (messages.empty())
         return true;
-    const auto status =
-        runBatch({true, false, false}, output, [&](Batch &batch) {
+#ifdef SMART_HOME_HAS_VOICE
+    PropertyReportBatch reports;
+    const auto publish = [&] {
+        if (!reports.reports.empty())
+            bus_.publish(reports);
+    };
+#endif
+    SaveStatus status;
+    try {
+        status = runBatch({true, false, false}, output, [&](Batch &batch) {
             for (const auto &message : messages) {
                 for (const auto &update : zigbee_->decodeTelemetry(message)) {
                     const auto id =
@@ -328,11 +336,32 @@ bool DeviceController::applyZigbee(
                     if (!driver)
                         throw std::runtime_error("Inventory driver missing.");
                     batch.rememberProperties(*driver);
-                    if (zigbee_->applyUpdate(*driver, update) && on_report)
+                    if (!zigbee_->applyUpdate(*driver, update))
+                        continue;
+#ifdef SMART_HOME_HAS_VOICE
+                    if (!update.retained())
+                        reports.reports.push_back({*id, update.capabilityId(),
+                                                   update.value(),
+                                                   message.received_at});
+#endif
+                    if (on_report)
                         on_report(update);
                 }
             }
         });
+    } catch (...) {
+#ifdef SMART_HOME_HAS_VOICE
+        reports.succeeded = false;
+        publish();
+#endif
+        throw;
+    }
+#ifdef SMART_HOME_HAS_VOICE
+    reports.succeeded = status != SaveStatus::Failed;
+    if (status == SaveStatus::Queued)
+        reports.save_position = store_.pendingSaves();
+    publish();
+#endif
     return status != SaveStatus::Busy;
 }
 
@@ -370,7 +399,14 @@ DeviceController::dispatch(Batch &batch, DeviceId id,
         batch.rememberProperties(*driver);
     auto result = dispatcher_.execute(
         Command(id, std::string(operation.id), operation.arguments));
-    return {std::move(result), zigbee_write};
+    CommandResult completed{std::move(result), zigbee_write};
+#ifdef SMART_HOME_HAS_VOICE
+    // Отсчёт после принятия публикации исключает сообщения, уже поступившие
+    // к моменту отправки, даже если их доставят из очереди позже.
+    if (zigbee_write)
+        completed.sent_at = std::chrono::steady_clock::now();
+#endif
+    return completed;
 }
 
 void DeviceController::executeDevices(const std::vector<DeviceId> &targets,
@@ -382,6 +418,14 @@ void DeviceController::executeDevices(const std::vector<DeviceId> &targets,
             for (const auto id : targets) {
                 try {
                     const auto result = dispatch(batch, id, operation);
+#ifdef SMART_HOME_HAS_VOICE
+                    if (operation.type == OperationType::Write)
+                        bus_.publish(
+                            PropertyWriteEvent{id,
+                                               std::string(operation.id.substr(
+                                                   0, operation.id.find('.'))),
+                                               std::nullopt});
+#endif
                     if (result.accepted_for_mqtt) {
                         output.writeLine("Device " + std::to_string(id) + " " +
                                          std::string(operation.id) +

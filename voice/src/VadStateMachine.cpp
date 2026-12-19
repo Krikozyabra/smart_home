@@ -65,18 +65,16 @@ void VadStateMachine::restoreHistory() {
     loud_frames_ = 0;
 }
 
-bool VadStateMachine::isSpeech(const audio::PcmSamples &frame) const {
+VadStateMachine::Result VadStateMachine::consume(const audio::PcmSamples &frame,
+                                                 std::size_t first,
+                                                 std::size_t last) {
     double squares = 0.0;
-    for (const auto sample : frame) {
-        const double normalized = sample / 32768.0;
+    for (auto i = first; i < last; ++i) {
+        const double normalized = frame[i] / 32768.0;
         squares += normalized * normalized;
     }
-    return std::sqrt(squares / frame.size()) >= threshold_;
-}
-
-VadStateMachine::Result
-VadStateMachine::consume(const audio::PcmSamples &frame) {
-    const bool speech = isSpeech(frame);
+    const bool speech =
+        first < last && std::sqrt(squares / (last - first)) >= threshold_;
     if (loud_frames_ < onset_frames_) {
         if (!speech) {
             if (loud_frames_ > 0)

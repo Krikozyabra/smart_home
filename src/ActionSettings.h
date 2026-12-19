@@ -18,10 +18,10 @@ struct ActionSettings {
 /** @brief Регистрирует локальные действия и загружает необязательные привязки.
  * @param path Путь относительно рабочего каталога или отсутствие файла
  * настроек.
- * @param[out] catalog Копия описаний с дополнительными именами сценариев.
+ * @param[out] config Получает каталог и отпечатки настроек команд.
  * @throws std::invalid_argument При ошибке файла, схемы или ссылки на сервис.
  * @pre Окружение стабильно до возврата. Вызывать до запуска потоков.
  */
 ActionSettings loadActions(const std::optional<std::string> &path,
-                           actions::ActionCatalog &catalog);
+                           nlu::NluConfig &config);
 } // namespace smart_home::runtime
